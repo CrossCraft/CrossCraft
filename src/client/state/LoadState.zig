@@ -9,6 +9,7 @@ const Screen = @import("../ui/Screen.zig");
 const GameState = @import("GameState.zig");
 const DisconnectState = @import("DisconnectState.zig");
 const Session = @import("Session.zig");
+const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
 
@@ -30,10 +31,8 @@ const caps = capabilities.ClientType(ae);
 
 const log = std.log.scoped(.game);
 
-// Level dimensions arrive after the compressed stream, so the client must
-// buffer it whole. PSP and 3DS cannot hold the maximum level beside the world.
-const max_compressed_bytes: usize = core.world_dims.max_length *
-    core.world_dims.max_height * core.world_dims.max_depth + 64 * 1024;
+// Extra headroom above raw block volume for gzip framing when buffering the compressed level stream before LevelFinalize reveals its dimensions.
+const compressed_level_framing_bytes: usize = 64 * 1024;
 
 var server_ready: std.atomic.Value(bool) = .init(false);
 var session_error: ?anyerror = null;
@@ -127,10 +126,7 @@ fn run_server_task(
     data_dir: std.Io.Dir,
     save_location: []const u8,
 ) void {
-    // The embedded server allocates the world and worldgen scratch from the
-    // user pool under the init_user budget (sized in config.zig).
-    // TODO(world-streaming): PSP & 3DS hold that budget at 12 MiB, so
-    // geometries needing more fail here with OutOfMemory.
+    // The embedded server allocates the world and worldgen scratch from the user pool under the profile's init_user budget and max_world_volume cap.
     const selected_save = if (save_location.len > 0) save_location else Server.default_save_location;
     const config: Server.GameConfig = .{
         .embedded = .{
@@ -139,6 +135,7 @@ fn run_server_task(
                 .save_location = selected_save,
                 .size = Session.singleplayer_size orelse .normal,
                 .height = Session.singleplayer_height orelse .normal,
+                .max_volume = game_config.current().max_world_volume,
             },
         },
     };
@@ -200,6 +197,8 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(alloc);
 
+    const max_world_volume: usize = game_config.current().max_world_volume;
+    const max_compressed_bytes: usize = max_world_volume + compressed_level_framing_bytes;
     var announced: ?World.WorldDims = null;
 
     done: while (true) {
@@ -247,6 +246,12 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
     }
 
     const dims = announced orelse return error.MissingLevelFinalize;
+    if (dims.volume() > max_world_volume) {
+        log.err("server world {d}x{d}x{d} ({d} blocks) exceeds limit of {d} blocks", .{
+            dims.length, dims.height, dims.depth, dims.volume(), max_world_volume,
+        });
+        return error.UnsupportedServerWorldSize;
+    }
 
     // The server sends gzip-compressed, Java Classic-compatible YZX data.
     var src = std.Io.Reader.fixed(compressed.items);

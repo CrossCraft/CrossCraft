@@ -22,6 +22,7 @@ pub const WorldConfig = struct {
     save_format: world.SaveFormat = world.default_format,
     size: world_dims.WorldSize = .normal,
     height: world_dims.WorldHeight = .normal,
+    max_volume: usize = world_dims.max_volume,
 
     pub fn dims(self: WorldConfig) world.WorldDims {
         return world_dims.from_presets(self.size, self.height);
@@ -312,6 +313,7 @@ pub fn init(
         save_dir,
         save_file_name,
         wcfg.dims(),
+        wcfg.max_volume,
         wcfg.seed,
         wcfg.save_format,
     );

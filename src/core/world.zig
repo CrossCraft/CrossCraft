@@ -123,9 +123,11 @@ pub fn init(
     save_dir: std.Io.Dir,
     save_file_name: []const u8,
     geometry: WorldDims,
+    max_volume: usize,
     seed: u64,
     format: SaveFormat,
 ) !void {
+    assert(max_volume >= wd.from_presets(.tiny, .normal).volume());
     // Saved geometry wins; configuration shapes only new worlds.
     const sniffed = SaveFormat.sniff_dims(io, save_dir, save_file_name, scratch);
     const load_geometry = sniffed orelse geometry;
@@ -136,6 +138,13 @@ pub fn init(
                 geometry.length, geometry.height, geometry.depth,
             });
         }
+    }
+    if (load_geometry.volume() > max_volume) {
+        log.err("World {d}x{d}x{d} ({d} blocks) exceeds limit of {d} blocks", .{
+            load_geometry.length,   load_geometry.height, load_geometry.depth,
+            load_geometry.volume(), max_volume,
+        });
+        return error.UnsupportedWorldSize;
     }
 
     try init_empty(allocator, io, save_dir, save_file_name, load_geometry, seed, format);

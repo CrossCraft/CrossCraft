@@ -475,6 +475,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .seed_len = &self.cw_seed_len,
                 .size = &self.cw_size,
                 .height = &self.cw_height,
+                .max_world_volume = game_config.current().max_world_volume,
                 .create_enabled = self.cw_create_enabled,
             };
             _ = CreateWorld.run(&ui, &cw);
@@ -585,6 +586,7 @@ fn update_create_world(self: *@This(), engine: *Engine, in: *const ui_input.UiIn
         .seed_len = &self.cw_seed_len,
         .size = &self.cw_size,
         .height = &self.cw_height,
+        .max_world_volume = game_config.current().max_world_volume,
         .create_enabled = self.cw_create_enabled,
     };
     const action = CreateWorld.run(&ui, &cw);
