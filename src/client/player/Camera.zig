@@ -79,7 +79,7 @@ pub fn render_state(self: *Camera) Rendering.RenderState {
 }
 
 /// Conservative AABB frustum test for a 16x16x16 section.
-pub fn section_visible(self: *const Camera, cx: u32, sy: u32, cz: u32) bool {
+pub fn section_visible(self: *const Camera, cx: i32, sy: i32, cz: i32) bool {
     const wx: f32 = @floatFromInt(cx * 16);
     const wy: f32 = @floatFromInt(sy * 16);
     const wz: f32 = @floatFromInt(cz * 16);

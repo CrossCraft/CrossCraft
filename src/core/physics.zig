@@ -9,7 +9,7 @@
 
 //! Swept-AABB collisions resolved nearest-first, with grounded step-up.
 const std = @import("std");
-const WorldData = @import("world/WorldData.zig");
+const WorldProvider = @import("world/WorldProvider.zig").WorldProvider;
 const Math = @import("math");
 
 const assert = std.debug.assert;
@@ -66,7 +66,7 @@ const ResolveState = struct {
 /// `pos` is feet-centred; `vel` is displacement in blocks per tick.
 /// Positive `step_size` enables grounded step-up. Returns the final position.
 pub fn move_and_wall_slide(
-    data: *const WorldData,
+    data: *WorldProvider,
     pos: [3]f32,
     vel: [3]f32,
     half_w: f32,
@@ -139,7 +139,7 @@ pub fn move_and_wall_slide(
 /// Raise, slide horizontally, and land within `step_size` for water-to-land exits.
 /// Returns null when obstructed or no surface above the original feet is reached.
 pub fn try_step_up(
-    data: *const WorldData,
+    data: *WorldProvider,
     pos: [3]f32,
     dx: f32,
     dz: f32,
@@ -164,7 +164,7 @@ pub fn try_step_up(
 
 /// Probe just below the feet when no movement result is available.
 pub fn is_on_ground(
-    data: *const WorldData,
+    data: *WorldProvider,
     pos: [3]f32,
     half_w: f32,
     height: f32,
@@ -202,7 +202,7 @@ fn extent_of(entity: Aabb, vel: [3]f32) Aabb {
 }
 
 fn broadphase(
-    data: *const WorldData,
+    data: *WorldProvider,
     entity: Aabb,
     vel: [3]f32,
     out: []Candidate,
@@ -243,17 +243,14 @@ fn broadphase(
 }
 
 /// World edges have solid floors and walls, but no ceiling.
-fn solid_block_aabb(data: *const WorldData, bx: i32, by: i32, bz: i32) ?Aabb {
+fn solid_block_aabb(data: *WorldProvider, bx: i32, by: i32, bz: i32) ?Aabb {
+    const dims = data.dims();
     if (by < 0) return full_cube(bx, by, bz);
-    if (by >= data.dims.height) return null;
-    if (bx < 0 or bx >= data.dims.length) return full_cube(bx, by, bz);
-    if (bz < 0 or bz >= data.dims.depth) return full_cube(bx, by, bz);
+    if (by >= dims.height) return null;
+    if (bx < 0 or bx >= dims.length) return full_cube(bx, by, bz);
+    if (bz < 0 or bz >= dims.depth) return full_cube(bx, by, bz);
 
-    const block = data.get_block(
-        @as(u16, @intCast(bx)),
-        @as(u16, @intCast(by)),
-        @as(u16, @intCast(bz)),
-    );
+    const block = data.get_block(bx, by, bz);
     if (!block.is_solid()) return null;
 
     const b = block.bounds();
@@ -318,7 +315,7 @@ fn insertion_sort(buf: []Candidate) void {
 }
 
 fn resolve_candidate(
-    data: *const WorldData,
+    data: *WorldProvider,
     state: *ResolveState,
     cand: Candidate,
 ) void {
@@ -399,7 +396,7 @@ fn clip_interval(min: *f32, max: *f32, velocity: *f32, barrier: f32, move_min: b
 }
 
 fn try_step(
-    data: *const WorldData,
+    data: *WorldProvider,
     state: *ResolveState,
     final: Aabb,
     block: Aabb,
@@ -430,7 +427,7 @@ fn try_step(
     return true;
 }
 
-fn overlaps_any_solid(data: *const WorldData, box: Aabb) bool {
+fn overlaps_any_solid(data: *WorldProvider, box: Aabb) bool {
     const bx_min: i32 = floor_i32(box.min_x);
     const by_min: i32 = floor_i32(box.min_y);
     const bz_min: i32 = floor_i32(box.min_z);
@@ -453,7 +450,7 @@ fn overlaps_any_solid(data: *const WorldData, box: Aabb) bool {
 }
 
 fn find_landing_y(
-    data: *const WorldData,
+    data: *WorldProvider,
     px: f32,
     start_y: f32,
     pz: f32,

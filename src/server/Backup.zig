@@ -3,8 +3,6 @@ const ae = @import("aether");
 const core = @import("core");
 const Math = @import("math");
 
-const Block = core.blocks.Block;
-
 const log = std.log.scoped(.backup);
 
 const epochs = [_]struct { name: []const u8, interval_s: u32, keep: usize }{
@@ -70,13 +68,14 @@ fn validate_save_file(io: std.Io, dir: std.Io.Dir, file_name: []const u8, scratc
         return false;
     }
 
-    const blocks = scratch.alloc(Block, dims.volume()) catch |err| {
+    var probe: core.World.WorldProvider = undefined;
+    probe.init_fixed_in_place(scratch, dims, 0) catch |err| {
         log.err("Failed to allocate world scratch for save validation: {}", .{err});
         return false;
     };
-    defer scratch.free(blocks);
+    defer probe.deinit();
 
-    const outcome = sniff.load_world(scratch, dims, blocks, &reader.interface) catch |err| {
+    const outcome = sniff.load_world(scratch, &probe, &reader.interface) catch |err| {
         log.warn("'{s}' failed to parse as {s}: {}", .{ file_name, @tagName(sniff), err });
         return false;
     };

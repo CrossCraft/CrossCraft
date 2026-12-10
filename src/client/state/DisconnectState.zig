@@ -8,6 +8,7 @@ const ResourcePack = @import("../ResourcePack.zig");
 const ui_input = @import("../ui/input.zig");
 const DisconnectScreen = @import("../ui/screens/Disconnect.zig");
 const Session = @import("Session.zig");
+const StateStorage = @import("StateStorage.zig");
 const MenuState = @import("MenuState.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 
@@ -20,12 +21,9 @@ const State = Core.State;
 const SpriteBatcher = ae.Ui.SpriteBatcher;
 const FontBatcher = ae.Ui.FontBatcher;
 
-var disconnect_state: @This() = undefined;
-var disconnect_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    disconnect_state_inst = disconnect_state.state();
-    engine.transition(&disconnect_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
 batcher: SpriteBatcher,

@@ -9,6 +9,7 @@ const Screen = @import("../ui/Screen.zig");
 const GameState = @import("GameState.zig");
 const DisconnectState = @import("DisconnectState.zig");
 const Session = @import("Session.zig");
+const StateStorage = @import("StateStorage.zig");
 const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
@@ -126,7 +127,8 @@ fn run_server_task(
     data_dir: std.Io.Dir,
     save_location: []const u8,
 ) void {
-    // The embedded server allocates the world and worldgen scratch from the user pool under the profile's init_user budget and max_world_volume cap.
+    // The embedded server allocates the world and worldgen scratch from the user pool under the profile's init_user budget.
+    const profile = game_config.current();
     const selected_save = if (save_location.len > 0) save_location else Server.default_save_location;
     const config: Server.GameConfig = .{
         .embedded = .{
@@ -135,7 +137,9 @@ fn run_server_task(
                 .save_location = selected_save,
                 .size = Session.singleplayer_size orelse .normal,
                 .height = Session.singleplayer_height orelse .normal,
-                .max_volume = game_config.current().max_world_volume,
+                .max_load_volume = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume,
+                .max_gen_volume = profile.max_world_volume,
+                .streaming_pool_pages = if (caps.memory.stream_world) profile.chunk_pool_pages else null,
             },
         },
     };
@@ -197,7 +201,8 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(alloc);
 
-    const max_world_volume: usize = game_config.current().max_world_volume;
+    const profile = game_config.current();
+    const max_world_volume: usize = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume;
     const max_compressed_bytes: usize = max_world_volume + compressed_level_framing_bytes;
     var announced: ?World.WorldDims = null;
 
@@ -278,11 +283,19 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
 
     // Multiplayer never persists (owned_locally stays false), so the
     // save filename is unused; pass the convention for symmetry.
-    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format);
+    const storage_mode: World.StorageMode = if (caps.memory.stream_world)
+        .{ .streaming = .{
+            .swap_dir = data_dir,
+            .swap_name = ".mp.swap",
+            .max_pool_pages = profile.chunk_pool_pages,
+        } }
+    else
+        .fixed;
+    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format, storage_mode);
     var world_owned_by_load = true;
     errdefer if (world_owned_by_load) World.deinit();
 
-    World.data.read_blocks_yzx(&decompress.reader) catch |err| {
+    World.provider.import_yzx(alloc, &decompress.reader) catch |err| {
         log.err("level decompress failed: {}", .{err});
         return err;
     };
@@ -322,16 +335,9 @@ server_notified: bool,
 render_alloc: std.mem.Allocator,
 inited: bool,
 
-var game_state: GameState = undefined;
-var state_inst: State = undefined;
-
-// Keep the large state outside MenuState for memory-constrained targets.
-var load_state: @This() = undefined;
-var load_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    load_state_inst = load_state.state();
-    engine.transition(&load_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
 fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
@@ -412,8 +418,8 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
             DisconnectState.transition_here(engine);
             return;
         }
-        state_inst = game_state.state();
-        engine.transition(&state_inst);
+        const next = StateStorage.as(GameState).state();
+        engine.transition(&next);
     }
 }
 

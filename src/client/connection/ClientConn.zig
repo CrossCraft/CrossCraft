@@ -156,11 +156,11 @@ fn on_block_change(ctx: *anyopaque, event: zb.SetBlockToClient) !void {
     // Singleplayer already applied this change to the shared world.
     const block: Block = @fromBackingInt(@intCast(event.block));
     World.lock_world();
-    World.data.apply_block(event.x, event.y, event.z, block);
+    World.provider.apply_block(event.x, event.y, event.z, block);
     World.unlock_world();
-    const cx: u8 = @intCast(event.x >> 4);
-    const cz: u8 = @intCast(event.z >> 4);
-    const sy: u8 = @intCast(event.y >> 4);
+    const cx: i32 = @intCast(event.x >> 4);
+    const cz: i32 = @intCast(event.z >> 4);
+    const sy: i32 = @intCast(event.y >> 4);
     const lx: u16 = event.x & 0xF;
     const ly: u16 = event.y & 0xF;
     const lz: u16 = event.z & 0xF;
@@ -169,13 +169,13 @@ fn on_block_change(ctx: *anyopaque, event: zb.SetBlockToClient) !void {
     if (event.y > 0) {
         var walk_y: u16 = event.y - 1;
         while (true) {
-            const walk_sy: u8 = @intCast(walk_y >> 4);
+            const walk_sy: i32 = @intCast(walk_y >> 4);
             wr.mark_section_dirty(cx, walk_sy, cz);
-            if (lx == 0 and cx > 0) wr.mark_section_dirty(cx - 1, walk_sy, cz);
+            if (lx == 0) wr.mark_section_dirty(cx - 1, walk_sy, cz);
             if (lx == 15) wr.mark_section_dirty(cx + 1, walk_sy, cz);
-            if (lz == 0 and cz > 0) wr.mark_section_dirty(cx, walk_sy, cz - 1);
+            if (lz == 0) wr.mark_section_dirty(cx, walk_sy, cz - 1);
             if (lz == 15) wr.mark_section_dirty(cx, walk_sy, cz + 1);
-            if (!World.data.get_block(event.x, walk_y, event.z).light_passes()) break;
+            if (!World.provider.get_block(event.x, walk_y, event.z).light_passes()) break;
             if (walk_y == 0) break;
             walk_y -= 1;
         }

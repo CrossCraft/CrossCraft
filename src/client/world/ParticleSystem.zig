@@ -80,9 +80,10 @@ pub fn deinit(self: *ParticleSystem) void {
 
 pub fn spawn_break(self: *ParticleSystem, block_id: Block, bx: u16, by: u16, bz: u16) void {
     assert(!block_id.is_air());
-    assert(bx < World.data.dims.length);
-    assert(by < World.data.dims.height);
-    assert(bz < World.data.dims.depth);
+    const dims = World.provider.dims();
+    assert(bx < dims.length);
+    assert(by < dims.height);
+    assert(bz < dims.depth);
 
     const tile = block_id.face_tile(.x_neg);
     const tu = self.atlas.tile_u(tile.col);
@@ -201,7 +202,7 @@ fn aabb_hits_solid(wx: f32, wy: f32, wz: f32) bool {
     const bz0: i32 = @intFromFloat(Math.floor(wz - CollisionRadius));
     const bz1: i32 = @intFromFloat(Math.floor(wz + CollisionRadius));
 
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     const max_x: i32 = @intCast(dims.length);
     const max_y: i32 = @intCast(dims.height);
     const max_z: i32 = @intCast(dims.depth);
@@ -215,7 +216,7 @@ fn aabb_hits_solid(wx: f32, wy: f32, wz: f32) bool {
             var bz = bz0;
             while (bz <= bz1) : (bz += 1) {
                 if (bz < 0 or bz >= max_z) continue;
-                const id = World.get_block(@intCast(bx), @intCast(by), @intCast(bz));
+                const id = World.get_block(bx, by, bz);
                 if (id.collision_height() > 0.0) return true;
             }
         }
@@ -227,11 +228,8 @@ fn point_sunlit(wx: f32, wy: f32, wz: f32) bool {
     const bx: i32 = @intFromFloat(Math.floor(wx));
     const by: i32 = @intFromFloat(Math.floor(wy));
     const bz: i32 = @intFromFloat(Math.floor(wz));
-    const dims = World.data.dims;
-    if (bx < 0 or bx >= @as(i32, @intCast(dims.length))) return true;
-    if (by < 0 or by >= @as(i32, @intCast(dims.height))) return true;
-    if (bz < 0 or bz >= @as(i32, @intCast(dims.depth))) return true;
-    return World.is_sunlit(@intCast(bx), @intCast(by), @intCast(bz));
+    if (!World.provider.in_playable_bounds(bx, by, bz)) return true;
+    return World.is_sunlit(bx, by, bz);
 }
 
 pub fn draw(self: *ParticleSystem, state: *const Rendering.RenderState) void {
@@ -272,8 +270,8 @@ fn encodable(local: f32) bool {
 
 test "particles survive and render across 512 block worlds" {
     const allocator = std.testing.allocator;
-    try World.data.init_in_place(allocator, core.world_dims.WorldDims.init(512, 128, 512), 0);
-    defer World.data.deinit();
+    try World.provider.init_fixed_in_place(allocator, core.world_dims.WorldDims.init(512, 128, 512), 0);
+    defer World.provider.deinit();
 
     // Exercise CPU simulation and mesh generation without a graphics context.
     var particles: ParticleSystem = .{
@@ -296,8 +294,8 @@ test "particles survive and render across 512 block worlds" {
         const x: f32 = @floatFromInt(bx);
         const z: f32 = @floatFromInt(bz);
         // Only the world-space spawn column is shaded.
-        @memset(World.data.light_map, 0);
-        World.data.light_map[@as(usize, bz) * 512 + bx] = 128;
+        @memset(World.provider.classic.light_map, 0);
+        World.provider.classic.light_map[@as(usize, bz) * 512 + bx] = 128;
         particles.spawn_break(.stone, bx, 64, bz);
         particles.update_particles(1.0 / 60.0);
         try std.testing.expectEqual(PerBreak, particles.count);

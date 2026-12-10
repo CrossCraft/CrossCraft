@@ -107,7 +107,7 @@ pub fn draw_plane(self: *Sky, camera: *const Camera, submerged: ?collision.Liqui
 
 /// `base` carries the cloud texture.
 pub fn draw_clouds(self: *Sky, camera: *const Camera, submerged: ?collision.Liquid, base: *const Rendering.RenderState) void {
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     const center: f32 = @floatFromInt(dims.length / 2);
     const cloud_y: f32 = @floatFromInt(dims.height + CloudYMargin);
     const m = Math.Mat4.scaling(CloudSize, 1.0, CloudSize)

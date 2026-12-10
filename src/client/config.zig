@@ -52,24 +52,24 @@ pub fn init_memory() Util.MemoryConfig {
     };
 }
 
-const gameplay_user_slack: u32 = 4 * Mb;
+const Kb: u32 = 1024;
+const gameplay_user_slack: u32 = 1 * Mb + 256 * Kb;
 
-pub fn gameplay_user_budget(dims: core.world_dims.WorldDims) u32 {
-    const world_bytes: u64 = dims.volume() +
-        dims.length * dims.depth + // light_map
-        4 * dims.chunk_count(); // chunk_counts + chunk_non_opaque (2 x u16)
+pub fn gameplay_user_budget() u32 {
+    const world_bytes: u64 = core.World.provider.memory_usage_bytes();
     return @intCast(world_bytes + gameplay_user_slack);
 }
 
-/// The world lives in the user pool, so a world larger than the profile assumed (e.g. 128 tall on the PSP) takes its extra bytes from render.
+/// The world lives in the user pool, so any pool/metadata growth takes its extra bytes from render.
 pub fn apply_runtime_budgets(engine: *Engine) void {
     const profile = current();
-    const user = Math.max(profile.rt_user, gameplay_user_budget(core.World.data.dims));
+    const user = Math.max(profile.rt_user, gameplay_user_budget());
     const total: u32 = @intCast(main_memory_bytes());
     assert(user + profile.rt_audio < total);
     set_budget_clamped(engine, .audio, profile.rt_audio);
     set_budget_clamped(engine, .user, user);
-    set_budget_clamped(engine, .render, Math.min(profile.rt_render, total - profile.rt_audio - user));
+    const reserved: u32 = @intCast(engine.pool_budget(.audio) + engine.pool_budget(.user));
+    set_budget_clamped(engine, .render, Math.min(profile.rt_render, total -| reserved));
 }
 
 /// Restore the startup pool layout.
