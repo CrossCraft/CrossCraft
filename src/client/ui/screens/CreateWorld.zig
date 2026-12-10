@@ -3,6 +3,7 @@ const widget_id = @import("../widget_id.zig");
 const core = @import("core");
 const std = @import("std");
 
+const assert = std.debug.assert;
 const wd = core.world_dims;
 
 pub const NameMax: u8 = @import("core").World.CreateName.NameMax;
@@ -28,6 +29,7 @@ pub const Ctx = struct {
     seed_len: *u8,
     size: *wd.WorldSize,
     height: *wd.WorldHeight,
+    max_world_volume: usize,
     create_enabled: bool,
 };
 
@@ -37,12 +39,10 @@ pub fn wid(w: Widget) widget_id.WidgetId {
     return widget_id.from(Widget, w);
 }
 
-fn cycle(comptime E: type, v: E) E {
-    const n = @typeInfo(E).@"enum".field_names.len;
-    return @fromBackingInt(@intCast((@backingInt(v) + 1) % n));
-}
-
 pub fn run(ui: *Ui, ctx: *Ctx) Action {
+    assert(ctx.max_world_volume >= wd.from_presets(.tiny, .normal).volume());
+    assert(wd.from_presets(ctx.size.*, ctx.height.*).volume() <= ctx.max_world_volume);
+
     var col = ui.stack(.{ .axis = .vertical, .anchor = .middle_center, .cross_align = .center, .gap = 4 });
     var action: Action = .none;
 
@@ -68,12 +68,46 @@ pub fn run(ui: *Ui, ctx: *Ctx) Action {
         var size_buf: [32]u8 = undefined;
         const size_label = std.fmt.bufPrint(&size_buf, "World Size: {s}", .{ctx.size.label()}) catch "World Size";
         if (ui.button(wid(.world_size), size_label, .{ .width = OptionW })) {
-            ctx.size.* = cycle(wd.WorldSize, ctx.size.*);
+            const count = @typeInfo(wd.WorldSize).@"enum".field_names.len;
+            var next: usize = (@as(usize, @backingInt(ctx.size.*)) + 1) % count;
+            for (0..count) |_| {
+                const candidate: wd.WorldSize = @fromBackingInt(@intCast(next));
+                if (wd.from_presets(candidate, .normal).volume() <= ctx.max_world_volume) {
+                    ctx.size.* = candidate;
+                    break;
+                }
+                next = (next + 1) % count;
+            }
+            if (wd.from_presets(ctx.size.*, ctx.height.*).volume() > ctx.max_world_volume) {
+                ctx.height.* = .normal;
+            }
+            assert(wd.from_presets(ctx.size.*, ctx.height.*).volume() <= ctx.max_world_volume);
         }
         var height_buf: [32]u8 = undefined;
         const height_label = std.fmt.bufPrint(&height_buf, "World Height: {s}", .{ctx.height.label()}) catch "World Height";
         if (ui.button(wid(.world_height), height_label, .{ .width = OptionW })) {
-            ctx.height.* = cycle(wd.WorldHeight, ctx.height.*);
+            const count = @typeInfo(wd.WorldHeight).@"enum".field_names.len;
+            var next: usize = (@as(usize, @backingInt(ctx.height.*)) + 1) % count;
+            for (0..count) |_| {
+                const candidate: wd.WorldHeight = @fromBackingInt(@intCast(next));
+                if (wd.from_presets(.tiny, candidate).volume() <= ctx.max_world_volume) {
+                    ctx.height.* = candidate;
+                    break;
+                }
+                next = (next + 1) % count;
+            }
+            if (wd.from_presets(ctx.size.*, ctx.height.*).volume() > ctx.max_world_volume) {
+                var raw = @backingInt(ctx.size.*);
+                while (raw > 0) {
+                    raw -= 1;
+                    const smaller: wd.WorldSize = @fromBackingInt(raw);
+                    if (wd.from_presets(smaller, ctx.height.*).volume() <= ctx.max_world_volume) {
+                        ctx.size.* = smaller;
+                        break;
+                    }
+                }
+            }
+            assert(wd.from_presets(ctx.size.*, ctx.height.*).volume() <= ctx.max_world_volume);
         }
         row.end();
     }

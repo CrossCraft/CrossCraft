@@ -1,13 +1,13 @@
 // Block physics, fluid spread, vegetation growth, and gravity.
 // Runtime mutation goes through `set_block` to settle gravity and notify clients;
-// bulk loaders bypass scheduling with `WorldData.apply_block`.
+// bulk loaders bypass scheduling with `WorldProvider.apply_block`.
 
 const std = @import("std");
 const wd = @import("../world_dims.zig");
 const blocks = @import("../blocks.zig");
 const assert = std.debug.assert;
 
-const WorldData = @import("WorldData.zig");
+const WorldProvider = @import("WorldProvider.zig").WorldProvider;
 
 const Block = blocks.Block;
 
@@ -122,7 +122,7 @@ pub fn deinit(self: *WorldSimulation, allocator: std.mem.Allocator) void {
 /// Process due work within the fixed packet/work budget and return the number
 /// of changes emitted. Entries that do not fit remain in ready_tail for the
 /// next tick; their dedup membership is kept intact until they execute.
-pub fn tick(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink) u32 {
+pub fn tick(self: *WorldSimulation, data: *WorldProvider, sink: BlockChangeSink) u32 {
     assert(self.pool_used <= self.node_pool.len);
     assert(self.enqueued.items.len <= self.pool_used);
     assert((self.free_head == Sentinel) == (self.pool_used == self.node_pool.len));
@@ -151,13 +151,13 @@ pub fn tick(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink) u32
     self.tick_count +%= 1;
     assert(emitted <= MaxBlockChangesPerTick);
     assert(self.enqueued.items.len <= self.pool_used);
-    data.tick_count = self.tick_count;
+    data.meta().tick_count = self.tick_count;
     return emitted;
 }
 
 /// Commit an edit and its gravity changes before returning. Falling blocks
 /// are placed directly at their landing cell, including in client updates.
-pub fn set_block(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink, x: u16, y: u16, z: u16, block: Block) u32 {
+pub fn set_block(self: *WorldSimulation, data: *WorldProvider, sink: BlockChangeSink, x: u16, y: u16, z: u16, block: Block) u32 {
     var emitted: u32 = 0;
     var source_y = y;
     var source_block = block;
@@ -180,7 +180,7 @@ pub fn set_block(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink
 
         // Removing or dropping this block also releases the stack above it.
         source_y += 1;
-        if (source_y >= data.dims.height) break;
+        if (source_y >= data.dims().height) break;
         source_block = data.get_block(x, source_y, z);
         if (!source_block.has_gravity()) break;
     }
@@ -189,7 +189,7 @@ pub fn set_block(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink
 
 fn process_block_update(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     loc: Location,
@@ -197,7 +197,7 @@ fn process_block_update(
     const x: u16 = loc.x;
     const y: u16 = loc.y;
     const z: u16 = loc.z;
-    self.enqueued_remove(data.get_index(x, y, z));
+    self.enqueued_remove(data.dims().block_index(x, y, z));
     const block = data.get_block(x, y, z);
 
     if (block.has_gravity()) {
@@ -297,14 +297,15 @@ fn wheel_insert(self: *WorldSimulation, loc: Location, delay: u32) void {
     self.circular_push_head(&self.wheel_buckets[slot], node_idx);
 }
 
-pub fn enqueue_neighbors_of(self: *WorldSimulation, data: *const WorldData, x: u16, y: u16, z: u16) void {
+pub fn enqueue_neighbors_of(self: *WorldSimulation, data: *WorldProvider, x: u16, y: u16, z: u16) void {
+    const dims = data.dims();
     self.try_enqueue(data, x, y, z);
     if (x > 0) self.try_enqueue(data, x - 1, y, z);
-    if (x + 1 < data.dims.length) self.try_enqueue(data, x + 1, y, z);
+    if (x + 1 < dims.length) self.try_enqueue(data, x + 1, y, z);
     if (y > 0) self.try_enqueue(data, x, y - 1, z);
-    if (y + 1 < data.dims.height) self.try_enqueue(data, x, y + 1, z);
+    if (y + 1 < dims.height) self.try_enqueue(data, x, y + 1, z);
     if (z > 0) self.try_enqueue(data, x, y, z - 1);
-    if (z + 1 < data.dims.depth) self.try_enqueue(data, x, y, z + 1);
+    if (z + 1 < dims.depth) self.try_enqueue(data, x, y, z + 1);
 }
 
 fn tick_delay(self: *WorldSimulation, block: Block) u32 {
@@ -312,10 +313,10 @@ fn tick_delay(self: *WorldSimulation, block: Block) u32 {
     return @intCast(self.rng.next() % 900 + 100);
 }
 
-fn try_enqueue(self: *WorldSimulation, data: *const WorldData, x: u16, y: u16, z: u16) void {
+fn try_enqueue(self: *WorldSimulation, data: *WorldProvider, x: u16, y: u16, z: u16) void {
     const block = data.get_block(x, y, z);
     if (!block.ticks()) return;
-    const idx = data.get_index(x, y, z);
+    const idx = data.dims().block_index(x, y, z);
     if (std.mem.indexOfScalar(u32, self.enqueued.items, idx) != null) return;
     if (self.free_head == Sentinel or self.enqueued.items.len >= PoolCapacity) {
         log.warn("world update dropped: wheel full (pool_used={d})", .{self.pool_used});
@@ -337,7 +338,7 @@ fn enqueued_remove(self: *WorldSimulation, idx: u32) void {
 /// available, so updates can stay allocation-free and atomic at
 /// the update level. Fast fluid cases are counted precisely where cheap so a
 /// large falling-water batch can use the full 2048-change budget.
-fn block_update_change_bound(data: *const WorldData, loc: Location) u32 {
+fn block_update_change_bound(data: *WorldProvider, loc: Location) u32 {
     const x: u16 = loc.x;
     const y: u16 = loc.y;
     const z: u16 = loc.z;
@@ -356,9 +357,9 @@ fn block_update_change_bound(data: *const WorldData, loc: Location) u32 {
     };
 }
 
-fn gravity_stack_change_bound(data: *const WorldData, x: u16, y: u16, z: u16) u32 {
+fn gravity_stack_change_bound(data: *WorldProvider, x: u16, y: u16, z: u16) u32 {
     var top_y = y;
-    while (top_y < data.dims.height and data.get_block(x, top_y, z).has_gravity()) {
+    while (top_y < data.dims().height and data.get_block(x, top_y, z).has_gravity()) {
         top_y += 1;
     }
     return 2 * @as(u32, top_y - y);
@@ -374,7 +375,7 @@ comptime {
         @compileError("the per-tick change budget must fit a fluid update and a complete falling stack");
 }
 
-fn water_change_bound(data: *const WorldData, x: u16, y: u16, z: u16, block: Block) u32 {
+fn water_change_bound(data: *WorldProvider, x: u16, y: u16, z: u16, block: Block) u32 {
     assert(block.is_water());
     const lava_neighbors = count_lava_neighbors(data, x, y, z);
     if (block == .flowing_water and !has_fluid_neighbor(data, x, y, z, true)) return lava_neighbors + 1 + gravity_stack_change_bound(data, x, y + 1, z);
@@ -382,7 +383,7 @@ fn water_change_bound(data: *const WorldData, x: u16, y: u16, z: u16, block: Blo
     return lava_neighbors + count_horizontal_air_neighbors(data, x, y, z);
 }
 
-fn lava_change_bound(data: *const WorldData, x: u16, y: u16, z: u16, block: Block) u32 {
+fn lava_change_bound(data: *WorldProvider, x: u16, y: u16, z: u16, block: Block) u32 {
     assert(block.is_lava());
     if (has_fluid_neighbor(data, x, y, z, true)) return 1;
     if (block == .flowing_lava and !has_fluid_neighbor(data, x, y, z, false)) return 1 + gravity_stack_change_bound(data, x, y + 1, z);
@@ -390,29 +391,31 @@ fn lava_change_bound(data: *const WorldData, x: u16, y: u16, z: u16, block: Bloc
     return count_horizontal_air_neighbors(data, x, y, z);
 }
 
-fn count_lava_neighbors(data: *const WorldData, x: u16, y: u16, z: u16) u32 {
+fn count_lava_neighbors(data: *WorldProvider, x: u16, y: u16, z: u16) u32 {
+    const dims = data.dims();
     var count: u32 = 0;
     if (x > 0 and data.get_block(x - 1, y, z).is_lava()) count += 1;
-    if (x + 1 < data.dims.length and data.get_block(x + 1, y, z).is_lava()) count += 1;
+    if (x + 1 < dims.length and data.get_block(x + 1, y, z).is_lava()) count += 1;
     if (y > 0 and data.get_block(x, y - 1, z).is_lava()) count += 1;
-    if (y + 1 < data.dims.height and data.get_block(x, y + 1, z).is_lava()) count += 1;
+    if (y + 1 < dims.height and data.get_block(x, y + 1, z).is_lava()) count += 1;
     if (z > 0 and data.get_block(x, y, z - 1).is_lava()) count += 1;
-    if (z + 1 < data.dims.depth and data.get_block(x, y, z + 1).is_lava()) count += 1;
+    if (z + 1 < dims.depth and data.get_block(x, y, z + 1).is_lava()) count += 1;
     return count;
 }
 
-fn count_horizontal_air_neighbors(data: *const WorldData, x: u16, y: u16, z: u16) u32 {
+fn count_horizontal_air_neighbors(data: *WorldProvider, x: u16, y: u16, z: u16) u32 {
+    const dims = data.dims();
     var count: u32 = 0;
     if (x > 0 and data.get_block(x - 1, y, z).is_air()) count += 1;
-    if (x + 1 < data.dims.length and data.get_block(x + 1, y, z).is_air()) count += 1;
+    if (x + 1 < dims.length and data.get_block(x + 1, y, z).is_air()) count += 1;
     if (z > 0 and data.get_block(x, y, z - 1).is_air()) count += 1;
-    if (z + 1 < data.dims.depth and data.get_block(x, y, z + 1).is_air()) count += 1;
+    if (z + 1 < dims.depth and data.get_block(x, y, z + 1).is_air()) count += 1;
     return count;
 }
 
 fn process_fluid(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -446,7 +449,7 @@ fn process_fluid(
 /// Returns true if the current block was consumed (lava turned to stone).
 fn check_lava_water(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -454,21 +457,22 @@ fn check_lava_water(
     z: u16,
     water: bool,
 ) bool {
+    const dims = data.dims();
     if (water) {
         if (x > 0 and data.get_block(x - 1, y, z).is_lava()) emitted.* += self.set_block(data, sink, x - 1, y, z, .stone);
-        if (x + 1 < data.dims.length and data.get_block(x + 1, y, z).is_lava()) emitted.* += self.set_block(data, sink, x + 1, y, z, .stone);
+        if (x + 1 < dims.length and data.get_block(x + 1, y, z).is_lava()) emitted.* += self.set_block(data, sink, x + 1, y, z, .stone);
         if (y > 0 and data.get_block(x, y - 1, z).is_lava()) emitted.* += self.set_block(data, sink, x, y - 1, z, .stone);
-        if (y + 1 < data.dims.height and data.get_block(x, y + 1, z).is_lava()) emitted.* += self.set_block(data, sink, x, y + 1, z, .stone);
+        if (y + 1 < dims.height and data.get_block(x, y + 1, z).is_lava()) emitted.* += self.set_block(data, sink, x, y + 1, z, .stone);
         if (z > 0 and data.get_block(x, y, z - 1).is_lava()) emitted.* += self.set_block(data, sink, x, y, z - 1, .stone);
-        if (z + 1 < data.dims.depth and data.get_block(x, y, z + 1).is_lava()) emitted.* += self.set_block(data, sink, x, y, z + 1, .stone);
+        if (z + 1 < dims.depth and data.get_block(x, y, z + 1).is_lava()) emitted.* += self.set_block(data, sink, x, y, z + 1, .stone);
         return false;
     } else {
         if ((x > 0 and data.get_block(x - 1, y, z).is_water()) or
-            (x + 1 < data.dims.length and data.get_block(x + 1, y, z).is_water()) or
+            (x + 1 < dims.length and data.get_block(x + 1, y, z).is_water()) or
             (y > 0 and data.get_block(x, y - 1, z).is_water()) or
-            (y + 1 < data.dims.height and data.get_block(x, y + 1, z).is_water()) or
+            (y + 1 < dims.height and data.get_block(x, y + 1, z).is_water()) or
             (z > 0 and data.get_block(x, y, z - 1).is_water()) or
-            (z + 1 < data.dims.depth and data.get_block(x, y, z + 1).is_water()))
+            (z + 1 < dims.depth and data.get_block(x, y, z + 1).is_water()))
         {
             emitted.* += self.set_block(data, sink, x, y, z, .stone);
             return true;
@@ -477,13 +481,14 @@ fn check_lava_water(
     }
 }
 
-fn has_fluid_neighbor(data: *const WorldData, x: u16, y: u16, z: u16, water: bool) bool {
+fn has_fluid_neighbor(data: *WorldProvider, x: u16, y: u16, z: u16, water: bool) bool {
+    const dims = data.dims();
     if (x > 0 and is_same_fluid(data.get_block(x - 1, y, z), water)) return true;
-    if (x + 1 < data.dims.length and is_same_fluid(data.get_block(x + 1, y, z), water)) return true;
+    if (x + 1 < dims.length and is_same_fluid(data.get_block(x + 1, y, z), water)) return true;
     if (y > 0 and is_same_fluid(data.get_block(x, y - 1, z), water)) return true;
-    if (y + 1 < data.dims.height and is_same_fluid(data.get_block(x, y + 1, z), water)) return true;
+    if (y + 1 < dims.height and is_same_fluid(data.get_block(x, y + 1, z), water)) return true;
     if (z > 0 and is_same_fluid(data.get_block(x, y, z - 1), water)) return true;
-    if (z + 1 < data.dims.depth and is_same_fluid(data.get_block(x, y, z + 1), water)) return true;
+    if (z + 1 < dims.depth and is_same_fluid(data.get_block(x, y, z + 1), water)) return true;
     return false;
 }
 
@@ -493,7 +498,7 @@ fn is_same_fluid(block: Block, water: bool) bool {
 
 fn spread_horizontal(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -502,13 +507,14 @@ fn spread_horizontal(
     flow: Block,
     water: bool,
 ) void {
+    const dims = data.dims();
     if (x > 0 and data.get_block(x - 1, y, z).is_air() and (!water or !is_near_sponge(data, x - 1, y, z)))
         emitted.* += self.set_block(data, sink, x - 1, y, z, flow);
-    if (x + 1 < data.dims.length and data.get_block(x + 1, y, z).is_air() and (!water or !is_near_sponge(data, x + 1, y, z)))
+    if (x + 1 < dims.length and data.get_block(x + 1, y, z).is_air() and (!water or !is_near_sponge(data, x + 1, y, z)))
         emitted.* += self.set_block(data, sink, x + 1, y, z, flow);
     if (z > 0 and data.get_block(x, y, z - 1).is_air() and (!water or !is_near_sponge(data, x, y, z - 1)))
         emitted.* += self.set_block(data, sink, x, y, z - 1, flow);
-    if (z + 1 < data.dims.depth and data.get_block(x, y, z + 1).is_air() and (!water or !is_near_sponge(data, x, y, z + 1)))
+    if (z + 1 < dims.depth and data.get_block(x, y, z + 1).is_air() and (!water or !is_near_sponge(data, x, y, z + 1)))
         emitted.* += self.set_block(data, sink, x, y, z + 1, flow);
 }
 
@@ -516,7 +522,7 @@ const SpongeRadius: i32 = 2;
 
 /// Called when a sponge is placed: absorb all water in a 5x5x5 cube and
 /// stream every removal through the caller-provided sink.
-pub fn sponge_absorb(self: *WorldSimulation, data: *WorldData, sink: BlockChangeSink, cx: u16, cy: u16, cz: u16) void {
+pub fn sponge_absorb(self: *WorldSimulation, data: *WorldProvider, sink: BlockChangeSink, cx: u16, cy: u16, cz: u16) void {
     var dx: i32 = -SpongeRadius;
     while (dx <= SpongeRadius) : (dx += 1) {
         var dy: i32 = -SpongeRadius;
@@ -526,7 +532,7 @@ pub fn sponge_absorb(self: *WorldSimulation, data: *WorldData, sink: BlockChange
                 const nx = @as(i32, cx) + dx;
                 const ny = @as(i32, cy) + dy;
                 const nz = @as(i32, cz) + dz;
-                if (nx < 0 or nx >= data.dims.length or ny < 0 or ny >= data.dims.height or nz < 0 or nz >= data.dims.depth) continue;
+                if (!data.in_playable_bounds(nx, ny, nz)) continue;
                 const ux: u16 = @intCast(nx);
                 const uy: u16 = @intCast(ny);
                 const uz: u16 = @intCast(nz);
@@ -539,7 +545,7 @@ pub fn sponge_absorb(self: *WorldSimulation, data: *WorldData, sink: BlockChange
     }
 }
 
-pub fn sponge_release(self: *WorldSimulation, data: *const WorldData, cx: u16, cy: u16, cz: u16) void {
+pub fn sponge_release(self: *WorldSimulation, data: *WorldProvider, cx: u16, cy: u16, cz: u16) void {
     var dx: i32 = -SpongeRadius;
     while (dx <= SpongeRadius) : (dx += 1) {
         var dy: i32 = -SpongeRadius;
@@ -549,14 +555,14 @@ pub fn sponge_release(self: *WorldSimulation, data: *const WorldData, cx: u16, c
                 const nx = @as(i32, cx) + dx;
                 const ny = @as(i32, cy) + dy;
                 const nz = @as(i32, cz) + dz;
-                if (nx < 0 or nx >= data.dims.length or ny < 0 or ny >= data.dims.height or nz < 0 or nz >= data.dims.depth) continue;
+                if (!data.in_playable_bounds(nx, ny, nz)) continue;
                 self.enqueue_neighbors_of(data, @intCast(nx), @intCast(ny), @intCast(nz));
             }
         }
     }
 }
 
-fn is_near_sponge(data: *const WorldData, x: u16, y: u16, z: u16) bool {
+fn is_near_sponge(data: *WorldProvider, x: u16, y: u16, z: u16) bool {
     var dx: i32 = -SpongeRadius;
     while (dx <= SpongeRadius) : (dx += 1) {
         var dy: i32 = -SpongeRadius;
@@ -566,8 +572,8 @@ fn is_near_sponge(data: *const WorldData, x: u16, y: u16, z: u16) bool {
                 const nx = @as(i32, x) + dx;
                 const ny = @as(i32, y) + dy;
                 const nz = @as(i32, z) + dz;
-                if (nx < 0 or nx >= data.dims.length or ny < 0 or ny >= data.dims.height or nz < 0 or nz >= data.dims.depth) continue;
-                if (data.get_block(@intCast(nx), @intCast(ny), @intCast(nz)) == .sponge) return true;
+                if (!data.in_playable_bounds(nx, ny, nz)) continue;
+                if (data.get_block(nx, ny, nz) == .sponge) return true;
             }
         }
     }
@@ -576,7 +582,7 @@ fn is_near_sponge(data: *const WorldData, x: u16, y: u16, z: u16) bool {
 
 fn commit_block_change(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -587,7 +593,7 @@ fn commit_block_change(
     data.apply_block(x, y, z, block);
     // Replacing a slow-tick block must allow its replacement to schedule now.
     // Orphaned entries safely re-read the current block when they execute.
-    self.enqueued_remove(data.get_index(x, y, z));
+    self.enqueued_remove(data.dims().block_index(x, y, z));
     sink.emit(.{ .x = x, .y = y, .z = z, .block = block });
     emitted.* += 1;
     self.enqueue_neighbors_of(data, x, y, z);
@@ -595,7 +601,7 @@ fn commit_block_change(
 
 fn grow_tree(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -603,13 +609,14 @@ fn grow_tree(
     z: u16,
     height: u32,
 ) void {
+    const dims = data.dims();
     if (y == 0) return;
     const base_y: u32 = @as(u32, y) - 1;
-    if (base_y + height + 2 >= data.dims.height) return;
+    if (base_y + height + 2 >= dims.height) return;
 
     var check_y: u32 = @as(u32, y) + 1;
     while (check_y <= base_y + height + 2) : (check_y += 1) {
-        if (check_y >= data.dims.height) return;
+        if (check_y >= dims.height) return;
         if (!data.get_block(x, @intCast(check_y), z).is_air()) return;
     }
 
@@ -628,7 +635,7 @@ fn grow_tree(
                 while (dz <= 2) : (dz += 1) {
                     const lx = @as(i32, @intCast(x)) + dx;
                     const lz = @as(i32, @intCast(z)) + dz;
-                    if (lx < 0 or lx >= data.dims.length or lz < 0 or lz >= data.dims.depth) continue;
+                    if (lx < 0 or lx >= dims.length or lz < 0 or lz >= dims.depth) continue;
                     if (!guard(@intCast(lx), @intCast(ly), @intCast(lz))) return;
                 }
             }
@@ -637,7 +644,7 @@ fn grow_tree(
 
     for (0..height) |i| {
         const ty: u32 = base_y + 1 + @as(u32, @intCast(i));
-        if (ty < data.dims.height) emitted.* += self.set_block(data, sink, x, @intCast(ty), z, .log);
+        if (ty < dims.height) emitted.* += self.set_block(data, sink, x, @intCast(ty), z, .log);
     }
 
     self.grow_tree_leaves(data, sink, emitted, x, base_y, z, height);
@@ -645,7 +652,7 @@ fn grow_tree(
 
 fn grow_tree_leaves(
     self: *WorldSimulation,
-    data: *WorldData,
+    data: *WorldProvider,
     sink: BlockChangeSink,
     emitted: *u32,
     x: u16,
@@ -653,9 +660,10 @@ fn grow_tree_leaves(
     z: u16,
     height: u32,
 ) void {
+    const dims = data.dims();
     for (0..4) |layer| {
         const ly: u32 = base_y + height - 2 + @as(u32, @intCast(layer));
-        if (ly >= data.dims.height) continue;
+        if (ly >= dims.height) continue;
         const r: i32 = if (layer < 2) 2 else 1;
         var dx: i32 = -r;
         while (dx <= r) : (dx += 1) {
@@ -667,7 +675,7 @@ fn grow_tree_leaves(
                 }
                 const lx = @as(i32, @intCast(x)) + dx;
                 const lz = @as(i32, @intCast(z)) + dz;
-                if (lx < 0 or lx >= data.dims.length or lz < 0 or lz >= data.dims.depth) continue;
+                if (lx < 0 or lx >= dims.length or lz < 0 or lz >= dims.depth) continue;
                 const ux: u16 = @intCast(lx);
                 const uz: u16 = @intCast(lz);
                 if (data.get_block(ux, @intCast(ly), uz).is_air()) {
@@ -692,11 +700,9 @@ const TestChangeRecorder = struct {
 };
 
 test "tick defers an overflow-sized fluid batch without buffering or dropping" {
-    var data: WorldData = undefined;
-    try data.init_in_place(std.testing.allocator, wd.default, 0x1234);
+    var data: WorldProvider = undefined;
+    try data.init_fixed_in_place(std.testing.allocator, wd.default, 0x1234);
     defer data.deinit();
-
-    data.compute_chunk_counts();
 
     var sim = try WorldSimulation.init(std.testing.allocator, 0x5678);
     defer sim.deinit(std.testing.allocator);
@@ -707,8 +713,8 @@ test "tick defers an overflow-sized fluid batch without buffering or dropping" {
 
     var i: u32 = 0;
     while (i < source_count) : (i += 1) {
-        const x: u16 = @intCast(i % data.dims.length);
-        const z: u16 = @intCast(i / data.dims.length);
+        const x: u16 = @intCast(i % data.dims().length);
+        const z: u16 = @intCast(i / data.dims().length);
         data.apply_block(x, 1, z, .still_water);
         sim.try_enqueue(&data, x, 1, z);
     }
@@ -734,11 +740,9 @@ test "tick defers an overflow-sized fluid batch without buffering or dropping" {
 }
 
 test "tick defers a multi-change update rather than partially committing it" {
-    var data: WorldData = undefined;
-    try data.init_in_place(std.testing.allocator, wd.default, 0x1234);
+    var data: WorldProvider = undefined;
+    try data.init_fixed_in_place(std.testing.allocator, wd.default, 0x1234);
     defer data.deinit();
-
-    data.compute_chunk_counts();
 
     var sim = try WorldSimulation.init(std.testing.allocator, 0x5678);
     defer sim.deinit(std.testing.allocator);
@@ -753,15 +757,15 @@ test "tick defers a multi-change update rather than partially committing it" {
     // Put the tree at the tail of the same due bucket. The water entries are
     // exact one-change updates, leaving 66 slots -- one less than a full tree
     // can emit -- when the tree reaches the head.
-    const tree_idx = data.get_index(tree_x, tree_y, tree_z);
+    const tree_idx = data.dims().block_index(tree_x, tree_y, tree_z);
     sim.enqueued.appendAssumeCapacity(tree_idx);
     sim.wheel_insert(.{ .x = @intCast(tree_x), .z = @intCast(tree_z), .y = @intCast(tree_y) }, 4);
 
     const water_count = MaxBlockChangesPerTick - MaxTreeChanges + 1;
     var i: u32 = 0;
     while (i < water_count) : (i += 1) {
-        const x: u16 = @intCast(i % data.dims.length);
-        const z: u16 = @intCast(i / data.dims.length);
+        const x: u16 = @intCast(i % data.dims().length);
+        const z: u16 = @intCast(i / data.dims().length);
         data.apply_block(x, 1, z, .still_water);
         sim.try_enqueue(&data, x, 1, z);
     }

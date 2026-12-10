@@ -24,6 +24,7 @@ const ControlsScreen = @import("../ui/screens/Controls.zig");
 const GameplayBindings = @import("../player/bindings.zig");
 const LoadState = @import("LoadState.zig");
 const Session = @import("Session.zig");
+const StateStorage = @import("StateStorage.zig");
 const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
@@ -48,12 +49,9 @@ const default_create_world_name = "world";
 const embedded_pack: []const u8 =
     if (build_options.embed_pack) @embedFile("default_pack") else &.{};
 
-var menu_state: @This() = undefined;
-var menu_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    menu_state_inst = menu_state.state();
-    engine.transition(&menu_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
 pub const ScreenId = enum { main, direct_connect, texture_packs, select_world, create_world, options, controls };
@@ -260,13 +258,13 @@ fn migrate_legacy_world_dat(alloc: std.mem.Allocator, io: std.Io, data_dir: std.
         return;
     };
 
-    const data = alloc.create(World.WorldData) catch |err| {
+    const data = alloc.create(World.WorldProvider) catch |err| {
         log.warn("legacy save migration: failed to allocate world data object: {}", .{err});
         return;
     };
     defer alloc.destroy(data);
 
-    data.init_in_place(alloc, legacy_dims, 0) catch |err| {
+    data.init_fixed_in_place(alloc, legacy_dims, 0) catch |err| {
         log.warn("legacy save migration: failed to allocate world data: {}", .{err});
         return;
     };
@@ -289,26 +287,27 @@ fn migrate_legacy_world_dat(alloc: std.mem.Allocator, io: std.Io, data_dir: std.
 // Legacy world.dat files predate configurable dimensions.
 const legacy_dims = core.world_dims.default;
 
-fn load_legacy_world_dat(io: std.Io, data_dir: std.Io.Dir, data: *World.WorldData) bool {
+fn load_legacy_world_dat(io: std.Io, data_dir: std.Io.Dir, data: *World.WorldProvider) bool {
     const file = data_dir.openFile(io, Server.legacy_save_file_name, .{}) catch return false;
     defer file.close(io);
 
     var read_buf: [32768]u8 = undefined;
     var reader = file.reader(io, &read_buf);
     const load_format: World.SaveFormat = .{ .classic_dat = .{} };
-    const outcome = load_format.load_world(data.backing_allocator, data.dims, data.blocks, &reader.interface) catch |err| {
+    const outcome = load_format.load_world(data.allocator(), data, &reader.interface) catch |err| {
         log.warn("legacy save migration: failed to load {s}: {}", .{ Server.legacy_save_file_name, err });
         return false;
     };
 
-    data.seed = outcome.seed;
-    data.tick_count = outcome.tick_count;
+    const meta = data.meta();
+    meta.seed = outcome.seed;
+    meta.tick_count = outcome.tick_count;
     if (outcome.name_len > 0) {
-        data.name = outcome.name;
-        data.name_len = outcome.name_len;
+        meta.name = outcome.name;
+        meta.name_len = outcome.name_len;
     }
-    data.uuid = outcome.uuid;
-    data.time_created = outcome.time_created;
+    meta.uuid = outcome.uuid;
+    meta.time_created = outcome.time_created;
     return true;
 }
 
@@ -317,7 +316,7 @@ fn write_converted_legacy_save(
     io: std.Io,
     saves_dir: std.Io.Dir,
     dest_name: []const u8,
-    data: *World.WorldData,
+    data: *World.WorldProvider,
 ) bool {
     if (comptime !caps.saves.legacy_migration) {
         log.warn("legacy save migration unavailable on wasm", .{});
@@ -475,6 +474,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .seed_len = &self.cw_seed_len,
                 .size = &self.cw_size,
                 .height = &self.cw_height,
+                .max_world_volume = game_config.current().max_world_volume,
                 .create_enabled = self.cw_create_enabled,
             };
             _ = CreateWorld.run(&ui, &cw);
@@ -585,6 +585,7 @@ fn update_create_world(self: *@This(), engine: *Engine, in: *const ui_input.UiIn
         .seed_len = &self.cw_seed_len,
         .size = &self.cw_size,
         .height = &self.cw_height,
+        .max_world_volume = game_config.current().max_world_volume,
         .create_enabled = self.cw_create_enabled,
     };
     const action = CreateWorld.run(&ui, &cw);

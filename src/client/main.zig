@@ -5,6 +5,7 @@ const log = std.log.scoped(.main);
 pub const build_options = @import("build_options");
 const capabilities = @import("capabilities");
 const MenuState = @import("state/MenuState.zig");
+const StateStorage = @import("state/StateStorage.zig");
 const ResourcePack = @import("ResourcePack.zig");
 const game_config = @import("config.zig");
 
@@ -21,7 +22,6 @@ pub const aether_options: ae.Options = .{
     },
 };
 
-var menu_state: MenuState = undefined;
 var engine: ae.Engine = undefined;
 
 pub fn main(init: std.process.Init) !void {
@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     const memory = try init.gpa.alignedAlloc(u8, .fromByteUnits(16), game_config.main_memory_bytes());
     defer if (!caps.memory.outlives_main) init.gpa.free(memory);
 
-    const state = menu_state.state();
+    const state = StateStorage.as(MenuState).state();
     try engine.init(init.io, init.environ_map, memory, &.{
         .memory = game_config.init_memory(),
         .width = 854,

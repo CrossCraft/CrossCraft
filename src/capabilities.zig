@@ -36,7 +36,9 @@ pub const MemoryProfile = struct {
     hardware: HardwareClass,
     total_memory_mb: u32,
     chunk_radius: u32,
+    chunk_pool_pages: u32,
     lod_near_radius_blocks: u32,
+    max_world_volume: u32,
 
     init_render: u32,
     init_audio: u32,
@@ -51,7 +53,9 @@ const desktop_profile: MemoryProfile = .{
     .hardware = .desktop,
     .total_memory_mb = 512,
     .chunk_radius = 16,
+    .chunk_pool_pages = 2048,
     .lod_near_radius_blocks = 96,
+    .max_world_volume = 32 * MB,
     .init_render = 8 * MB,
     .init_audio = 2 * MB,
     .init_user = 74 * MB,
@@ -64,7 +68,9 @@ const web_profile: MemoryProfile = .{
     .hardware = .desktop,
     .total_memory_mb = WEB_TOTAL_MEMORY_MB,
     .chunk_radius = 8,
+    .chunk_pool_pages = 1024,
     .lod_near_radius_blocks = 96,
+    .max_world_volume = 32 * MB,
     .init_audio = desktop_profile.init_audio,
     .init_user = desktop_profile.init_user,
     // Comptime arithmetic rejects pools larger than the total.
@@ -86,39 +92,45 @@ const psp_phat_profile: MemoryProfile = .{
     .hardware = .psp_phat,
     .total_memory_mb = 18,
     .chunk_radius = 4,
+    .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 0, // Always opaque leaves
+    .max_world_volume = 8 * MB,
     .init_render = 2 * MB,
     .init_audio = 1 * MB,
-    .init_user = 13 * MB,
-    .rt_render = 13 * MB + 512 * KB,
+    .init_user = 15 * MB,
+    .rt_render = 16 * MB,
     .rt_audio = 0,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB,
 };
 
 const psp_slim_profile: MemoryProfile = .{
     .hardware = .psp_slim,
     .total_memory_mb = 36,
     .chunk_radius = 6,
+    .chunk_pool_pages = 384,
     .lod_near_radius_blocks = 28,
+    .max_world_volume = 16 * MB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
-    .init_user = 14 * MB,
-    .rt_render = 29 * MB + 768 * KB,
+    .init_user = 30 * MB,
+    .rt_render = 33 * MB + 512 * KB,
     .rt_audio = 0 * KB,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB + 512 * KB,
 };
 
 const old_3ds_profile: MemoryProfile = .{
     .hardware = .old_3ds,
     .total_memory_mb = NINTENDO_3DS_TOTAL_MEMORY_MB,
     .chunk_radius = 4,
+    .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 28,
+    .max_world_volume = 16 * MB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
-    .init_user = 14 * MB,
-    .rt_render = 26 * MB,
+    .init_user = 26 * MB,
+    .rt_render = 29 * MB + 512 * KB,
     .rt_audio = 512 * KB,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB,
 };
 
 const new_3ds_profile: MemoryProfile = blk: {
@@ -126,6 +138,23 @@ const new_3ds_profile: MemoryProfile = blk: {
     profile.hardware = .new_3ds;
     break :blk profile;
 };
+
+comptime {
+    for ([_]MemoryProfile{
+        desktop_profile,
+        web_profile,
+        nintendo_switch_profile,
+        psp_phat_profile,
+        psp_slim_profile,
+        old_3ds_profile,
+        new_3ds_profile,
+    }) |profile| {
+        if (@as(u64, profile.init_render) + profile.init_audio + profile.init_user > @as(u64, profile.total_memory_mb) * MB)
+            @compileError("init pools exceed total_memory_mb");
+        if (profile.max_world_volume > 32 * MB)
+            @compileError("max_world_volume exceeds representable world limit");
+    }
+}
 
 /// Instantiate with the client's engine module; SDK paths remain lazy so
 /// std-only consumers and builds for other targets do not need console SDKs.
@@ -239,6 +268,8 @@ pub fn ClientType(comptime ae: type) type {
         pub const memory = struct {
             pub const outlives_main = ae.platform == .wasm;
             pub const separate_worldgen_scratch = ae.platform == .wasm;
+            /// Browser builds keep virtual FS in RAM, so fixed storage avoids doubling world memory.
+            pub const stream_world = ae.platform != .wasm;
             // Capacity must cover every runtime model supported by the binary.
             pub const max_chunk_radius: u32 = switch (ae.platform) {
                 .psp => psp_slim_profile.chunk_radius,

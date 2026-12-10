@@ -72,7 +72,6 @@ mp_read_thread: ?Util.Thread,
 compressor_started: bool,
 world: WorldRenderer,
 player: Player,
-ui_batcher: SpriteBatcher,
 font_batcher: FontBatcher,
 iso_blocks: IsoBlockDrawer,
 hud_prepared: ?UiDrawList.Prepared = null,
@@ -108,7 +107,6 @@ dump_world_name: [DumpWorldScreen.NameMax]u8,
 dump_world_name_len: u8,
 pause_ui_repeat: ui_input.Repeat,
 pause_batcher: SpriteBatcher,
-pause_font_batcher: FontBatcher,
 inited: bool,
 
 fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
@@ -190,7 +188,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         // Handshake has not landed yet. Fall back to the world center at
         // eye-level-ish rather than a fixed position, so tiny worlds do not
         // start on their edge; the spawn packet corrects this on arrival.
-        const dims = World.data.dims;
+        const dims = World.provider.dims();
         try self.player.init(
             @as(f32, @floatFromInt(dims.length / 2)),
             @as(f32, @floatFromInt(dims.height - 20)),
@@ -206,6 +204,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
 
     try self.world.init_in_place(
+        engine,
         render_alloc,
         engine.io,
         ResourcePack.get_tex(.terrain),
@@ -219,8 +218,6 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.conn.world_renderer = &self.world;
 
     self.player.particle_sink = &self.world.particles;
-
-    self.ui_batcher = try SpriteBatcher.init(render_alloc);
 
     self.font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
 
@@ -253,9 +250,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.report_timer = 0;
     self.hud_hidden = false;
 
-    // Separate batchers guarantee the pause overlay flushes after gameplay UI.
+    // Separate batcher guarantees the pause dim overlay flushes after gameplay UI.
     self.pause_batcher = try SpriteBatcher.init(render_alloc);
-    self.pause_font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
     self.paused = false;
     self.pause_screen = .main;
     self.pause_ui_repeat = .{};
@@ -344,10 +340,8 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.pause_controls_ui_state.deinit();
     self.pause_dump_ui_state.deinit();
     self.iso_blocks.deinit();
-    self.pause_font_batcher.deinit();
     self.pause_batcher.deinit();
     self.font_batcher.deinit();
-    self.ui_batcher.deinit();
     self.world.deinit();
 
     // Keep compression alive until the final singleplayer save completes.
@@ -435,7 +429,7 @@ fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
 
 fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !bool {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
     const action = PauseMenu.run(&ui, Session.mode == .singleplayer);
     ui.end();
 
@@ -463,7 +457,7 @@ fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInpu
 
 fn update_pause_options(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_options_ui_state, in, OptionsScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_options_ui_state, in, OptionsScreen.LayerBase);
     const action = OptionsScreen.run(&ui, &Options.current, &self.pause_options_rd_view, .{});
     ui.end();
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
@@ -480,7 +474,7 @@ fn update_pause_options(self: *@This(), engine: *Engine, in: *const ui_input.UiI
 
 fn update_pause_controls(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_controls_ui_state, in, OptionsScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_controls_ui_state, in, OptionsScreen.LayerBase);
     const result = ControlsScreen.run(&ui, &Options.current, pause_controls_ctx(self));
     ui.end();
     if (result.changed) apply_control_options(engine);
@@ -529,7 +523,7 @@ fn update_pause_dump_world(self: *@This(), in: *const ui_input.UiInput) !void {
     };
 
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_dump_ui_state, in, DumpWorldScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_dump_ui_state, in, DumpWorldScreen.LayerBase);
     var dump_ctx: DumpWorldScreen.Ctx = .{
         .name = &self.dump_world_name,
         .name_len = &self.dump_world_name_len,
@@ -689,19 +683,6 @@ fn begin_game_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *con
     });
 }
 
-fn begin_pause_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *const ui_input.UiInput, layer_base: u8) Ui {
-    return Ui.begin(.{
-        .draw = list,
-        .state = ui_state,
-        .input = in,
-        .fonts = &self.pause_font_batcher,
-        .gui_tex = ResourcePack.get_tex(.gui),
-        .glyphs_tex = ResourcePack.get_tex(.glyphs),
-        .screen = Screen.logical_rect(),
-        .layer_base = layer_base,
-    });
-}
-
 fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
 
@@ -810,7 +791,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         // Classic); the masked ActionSet zeroes input.
         self.player.update(&engine.input, dt);
         if (self.player.selected) |hit| {
-            const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+            const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) try self.selection.update(block_id.bounds());
         }
     }
@@ -879,7 +860,7 @@ fn player_in_shadow(player: *const Player) bool {
     const fx = Math.floor(player.pos_x);
     const fy = Math.floor(eye_y);
     const fz = Math.floor(player.pos_z);
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     if (fx < 0.0 or fx >= @as(f32, @floatFromInt(dims.length))) return false;
     if (fy < 0.0 or fy >= @as(f32, @floatFromInt(dims.height))) return false;
     if (fz < 0.0 or fz >= @as(f32, @floatFromInt(dims.depth))) return false;
@@ -898,11 +879,11 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         if (self.pause_prepared) |*prepared| prepared.deinit();
         self.pause_prepared = null;
     }
-    self.ui_batcher.clear();
     self.font_batcher.clear();
     self.iso_blocks.begin();
 
     var hud_list: UiDrawList = .{};
+    hud_list.bind_font(&self.font_batcher);
 
     if (!self.hud_hidden) {
         hud_list.add_text(&.{
@@ -972,12 +953,10 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     }
 
     try hud_list.prepare_into(&self.hud_prepared, &self.font_batcher, &self.iso_blocks);
-    try self.ui_batcher.update();
     self.iso_blocks.update();
     try self.font_batcher.update();
 
     self.pause_batcher.clear();
-    self.pause_font_batcher.clear();
     if (!self.paused) return;
 
     draw_pause_dim(self);
@@ -985,24 +964,24 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     switch (self.pause_screen) {
         .main => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
             _ = PauseMenu.run(&ui, Session.mode == .singleplayer);
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .options => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_options_ui_state, &none, OptionsScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_options_ui_state, &none, OptionsScreen.LayerBase);
             _ = OptionsScreen.run(&ui, &Options.current, &self.pause_options_rd_view, .{});
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .controls => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_controls_ui_state, &none, OptionsScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_controls_ui_state, &none, OptionsScreen.LayerBase);
             _ = ControlsScreen.run(&ui, &Options.current, pause_controls_ctx(self));
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .dump_world => {
             var path_buf: [World.DumpName.PathMax]u8 = undefined;
@@ -1012,7 +991,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
                 break :blk true;
             };
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_dump_ui_state, &none, DumpWorldScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_dump_ui_state, &none, DumpWorldScreen.LayerBase);
             var dump_ctx: DumpWorldScreen.Ctx = .{
                 .name = &self.dump_world_name,
                 .name_len = &self.dump_world_name_len,
@@ -1020,11 +999,10 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
             };
             _ = DumpWorldScreen.run(&ui, &dump_ctx);
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
     }
     try self.pause_batcher.update();
-    try self.pause_font_batcher.update();
 }
 
 fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) anyerror!void {
@@ -1052,7 +1030,7 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     // Pull the block-bounds outline toward the camera to avoid coplanar z-fighting.
     if (self.player.selected) |hit| blk: {
-        const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+        const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
         if (block_id.is_air()) break :blk;
         const bounds = block_id.bounds();
         Rendering.set_state(&world);
@@ -1088,7 +1066,6 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     // UI layers stack in draw order: sprite, block-icon, then text. Without depth testing they need no depth clear between them.
     const hud: Rendering.RenderState = .{ .depth_test = false };
-    self.ui_batcher.draw(&hud);
     self.iso_blocks.draw(&hud);
     self.font_batcher.draw(&hud);
     if (self.inventory_prepared) |*prepared| prepared.draw(&hud);
@@ -1096,7 +1073,6 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     if (self.paused) {
         self.pause_batcher.draw(&hud);
-        self.pause_font_batcher.draw(&hud);
         if (self.pause_prepared) |*prepared| prepared.draw(&hud);
     }
 }
@@ -1139,7 +1115,7 @@ fn draw_hud_prompts(self: *@This(), list: *UiDrawList) void {
         buf[n] = Prompts.inventory();
         n += 1;
         if (self.player.selected) |hit| {
-            const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+            const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) {
                 if (hit.has_place) {
                     buf[n] = Prompts.place();

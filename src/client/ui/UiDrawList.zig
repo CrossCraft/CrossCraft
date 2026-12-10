@@ -1,5 +1,6 @@
 //! CrossCraft artwork/block adapters around Aether's bounded command list.
 const std = @import("std");
+const assert = std.debug.assert;
 const ae = @import("aether");
 const capabilities = @import("capabilities");
 const IsoBlockDrawer = @import("IsoBlockDrawer.zig");
@@ -25,7 +26,6 @@ clips: [16]ae.Ui.LogicalRect = undefined,
 implementation: ?Native = null,
 font: ?*const ae.Ui.FontBatcher = null,
 count: usize = 0,
-var placeholder_font: ae.Ui.FontBatcher = undefined;
 
 pub fn native(self: *List) *Native {
     if (self.implementation == null) self.implementation = .{ .allocator = undefined, .commands = &self.commands, .text_buffer = &self.text, .clips = &self.clips };
@@ -58,7 +58,8 @@ pub fn add_rect(self: *List, command: *const RectCmd) void {
     self.checked(self.native().add_rect(.{ .x0 = x, .y0 = y, .x1 = x + command.pos_extent.x, .y1 = y + command.pos_extent.y }, command.color, command.layer));
 }
 pub fn add_text(self: *List, command: *const TextCmd) void {
-    self.checked(self.native().add_text(self.font orelse &placeholder_font, command.*));
+    assert(self.font != null);
+    self.checked(self.native().add_text(self.font.?, command.*));
 }
 pub fn add_iso_block(self: *List, payload: *const IsoBlockCmd) void {
     const extent = payload.half_extent_px * 2;

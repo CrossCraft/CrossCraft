@@ -9,6 +9,8 @@ const Screen = @import("../ui/Screen.zig");
 const GameState = @import("GameState.zig");
 const DisconnectState = @import("DisconnectState.zig");
 const Session = @import("Session.zig");
+const StateStorage = @import("StateStorage.zig");
+const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
 
@@ -30,10 +32,8 @@ const caps = capabilities.ClientType(ae);
 
 const log = std.log.scoped(.game);
 
-// Level dimensions arrive after the compressed stream, so the client must
-// buffer it whole. PSP and 3DS cannot hold the maximum level beside the world.
-const max_compressed_bytes: usize = core.world_dims.max_length *
-    core.world_dims.max_height * core.world_dims.max_depth + 64 * 1024;
+// Extra headroom above raw block volume for gzip framing when buffering the compressed level stream before LevelFinalize reveals its dimensions.
+const compressed_level_framing_bytes: usize = 64 * 1024;
 
 var server_ready: std.atomic.Value(bool) = .init(false);
 var session_error: ?anyerror = null;
@@ -127,10 +127,8 @@ fn run_server_task(
     data_dir: std.Io.Dir,
     save_location: []const u8,
 ) void {
-    // The embedded server allocates the world and worldgen scratch from the
-    // user pool under the init_user budget (sized in config.zig).
-    // TODO(world-streaming): PSP & 3DS hold that budget at 12 MiB, so
-    // geometries needing more fail here with OutOfMemory.
+    // The embedded server allocates the world and worldgen scratch from the user pool under the profile's init_user budget.
+    const profile = game_config.current();
     const selected_save = if (save_location.len > 0) save_location else Server.default_save_location;
     const config: Server.GameConfig = .{
         .embedded = .{
@@ -139,6 +137,9 @@ fn run_server_task(
                 .save_location = selected_save,
                 .size = Session.singleplayer_size orelse .normal,
                 .height = Session.singleplayer_height orelse .normal,
+                .max_load_volume = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume,
+                .max_gen_volume = profile.max_world_volume,
+                .streaming_pool_pages = if (caps.memory.stream_world) profile.chunk_pool_pages else null,
             },
         },
     };
@@ -200,6 +201,9 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(alloc);
 
+    const profile = game_config.current();
+    const max_world_volume: usize = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume;
+    const max_compressed_bytes: usize = max_world_volume + compressed_level_framing_bytes;
     var announced: ?World.WorldDims = null;
 
     done: while (true) {
@@ -247,6 +251,12 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
     }
 
     const dims = announced orelse return error.MissingLevelFinalize;
+    if (dims.volume() > max_world_volume) {
+        log.err("server world {d}x{d}x{d} ({d} blocks) exceeds limit of {d} blocks", .{
+            dims.length, dims.height, dims.depth, dims.volume(), max_world_volume,
+        });
+        return error.UnsupportedServerWorldSize;
+    }
 
     // The server sends gzip-compressed, Java Classic-compatible YZX data.
     var src = std.Io.Reader.fixed(compressed.items);
@@ -273,11 +283,19 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
 
     // Multiplayer never persists (owned_locally stays false), so the
     // save filename is unused; pass the convention for symmetry.
-    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format);
+    const storage_mode: World.StorageMode = if (caps.memory.stream_world)
+        .{ .streaming = .{
+            .swap_dir = data_dir,
+            .swap_name = ".mp.swap",
+            .max_pool_pages = profile.chunk_pool_pages,
+        } }
+    else
+        .fixed;
+    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format, storage_mode);
     var world_owned_by_load = true;
     errdefer if (world_owned_by_load) World.deinit();
 
-    World.data.read_blocks_yzx(&decompress.reader) catch |err| {
+    World.provider.import_yzx(alloc, &decompress.reader) catch |err| {
         log.err("level decompress failed: {}", .{err});
         return err;
     };
@@ -317,16 +335,9 @@ server_notified: bool,
 render_alloc: std.mem.Allocator,
 inited: bool,
 
-var game_state: GameState = undefined;
-var state_inst: State = undefined;
-
-// Keep the large state outside MenuState for memory-constrained targets.
-var load_state: @This() = undefined;
-var load_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    load_state_inst = load_state.state();
-    engine.transition(&load_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
 fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
@@ -407,8 +418,8 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
             DisconnectState.transition_here(engine);
             return;
         }
-        state_inst = game_state.state();
-        engine.transition(&state_inst);
+        const next = StateStorage.as(GameState).state();
+        engine.transition(&next);
     }
 }
 
@@ -428,7 +439,7 @@ fn prepare_batches(self: *@This()) !void {
     const load_status = World.get_load_status();
     const progress: f32 = switch (load_status) {
         .loading => Math.min(self.time / 3.0, 1.0),
-        .generating => Math.min(self.time / 3.0, 1.0),
+        .generating => |phase| @as(f32, @floatFromInt(@backingInt(phase))) / @as(f32, @floatFromInt(std.enums.values(@TypeOf(phase)).len)),
         .downloading => |pct| @as(f32, @floatFromInt(pct)) / 100.0,
         .complete => 1.0,
     };
@@ -497,7 +508,16 @@ fn prepare_batches(self: *@This()) !void {
         }
         break :blk switch (load_status) {
             .loading => "Loading...",
-            .generating => "Generating level...",
+            .generating => |phase| switch (phase) {
+                .raising => "Raising...",
+                .strata => "Layering...",
+                .caves => "Carving...",
+                .ores => "Placing ores...",
+                .water => "Flooding water...",
+                .lava => "Flooding lava...",
+                .surface => "Surfacing...",
+                .plants => "Planting...",
+            },
             .downloading => "Receiving chunks...",
             .complete => "Done!",
         };

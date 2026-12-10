@@ -444,7 +444,7 @@ fn send_world(self: *Client) !void {
     self.drain_outbound();
 
     if (self.local) {
-        const size = world.data.dims.to_array();
+        const size = world.provider.dims().to_array();
         try proto.send_level_finalize_to_client(self.writer, size[0], size[1], size[2]);
         try self.writer.flush();
         return;
@@ -490,7 +490,7 @@ fn send_world_impl(self: *Client) !void {
     var chunk_buf: [1024]u8 = @splat(0);
 
     const out = self.out orelse return error.WriteFailed;
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     const volume = dims.volume();
     var sender = ChunkSender.init(out, &chunk_buf, @intCast(volume + 4));
     try compress_worker.reset(&sender.interface);
@@ -509,7 +509,7 @@ fn send_world_impl(self: *Client) !void {
     try compress_worker.compressor.writer.writeAll(&size_header);
     sender.raw_written = 4;
 
-    try world.data.write_blocks_yzx(Server.io, &compress_worker.compressor.writer);
+    try world.provider.write_blocks_yzx(Server.io, &compress_worker.compressor.writer);
     sender.raw_written = @intCast(volume + 4);
     try compress_worker.compressor.finish();
 
@@ -767,7 +767,7 @@ fn handle_set_block(ctx: *anyopaque, event: zb.SetBlockToServer) !void {
     const self = ctx_to_client(ctx);
     if (!require_active(self)) return;
 
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (event.x >= dims.length or event.y >= dims.height or event.z >= dims.depth)
         return;
 
@@ -775,7 +775,7 @@ fn handle_set_block(ctx: *anyopaque, event: zb.SetBlockToServer) !void {
         world.lock_world();
         defer world.unlock_world();
 
-        try self.send_block_change(event.x, event.y, event.z, world.data.get_block(event.x, event.y, event.z));
+        try self.send_block_change(event.x, event.y, event.z, world.provider.get_block(event.x, event.y, event.z));
         return;
     }
 
@@ -801,10 +801,10 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     defer world.unlock_world();
 
     if (!self.session_open()) {
-        self.send_block_change(event.x, event.y, event.z, world.data.get_block(event.x, event.y, event.z)) catch {};
+        self.send_block_change(event.x, event.y, event.z, world.provider.get_block(event.x, event.y, event.z)) catch {};
         return;
     }
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (event.x >= dims.length or event.y >= dims.height or event.z >= dims.depth) return;
 
     // Validate untrusted mode bytes before converting to an enum.
@@ -816,7 +816,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
         return;
     }
 
-    const old_block = world.data.get_block(event.x, event.y, event.z);
+    const old_block = world.provider.get_block(event.x, event.y, event.z);
 
     var emitted: u32 = 0;
     if (mode == .destroy) {
@@ -836,7 +836,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
         // Reassert this cell to undo optimistic client placement before
         // upgrading the slab below.
         if (block == .slab and event.y > 0) {
-            const below = world.data.get_block(event.x, event.y - 1, event.z);
+            const below = world.provider.get_block(event.x, event.y - 1, event.z);
             if (below == .slab) {
                 Server.broadcast_block_change(event.x, event.y, event.z, old_block);
                 _ = world.set_block(Server.block_change_sink, event.x, event.y - 1, event.z, .double_slab);
@@ -858,7 +858,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     // settled cell so the client's predicted state cannot drift. Committed
     // operations already corrected clients through the change sink.
     if (emitted == 0) {
-        const settled = world.data.get_block(event.x, event.y, event.z);
+        const settled = world.provider.get_block(event.x, event.y, event.z);
         if (settled != if (mode == .destroy) blocks.Block.air else block) {
             Server.broadcast_block_change(event.x, event.y, event.z, settled);
         }

@@ -22,6 +22,11 @@ pub const WorldConfig = struct {
     save_format: world.SaveFormat = world.default_format,
     size: world_dims.WorldSize = .normal,
     height: world_dims.WorldHeight = .normal,
+    max_load_volume: usize = world_dims.max_volume,
+    max_gen_volume: usize = world_dims.max_volume,
+    /// Non-null enables LRU swap-file streaming (embedded clients); null uses
+    /// fixed in-RAM storage (standalone servers, WASM).
+    streaming_pool_pages: ?usize = null,
 
     pub fn dims(self: WorldConfig) world.WorldDims {
         return world_dims.from_presets(self.size, self.height);
@@ -165,10 +170,10 @@ pub const TeleportError = error{ UnknownPlayer, Unauthenticated, UnsafeDestinati
 /// Feet position in block units of a valid teleport destination, checked
 /// against world bounds and non-solid feet/head cells.
 pub fn safe_destination(x: u16, y: u16, z: u16) bool {
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (x >= dims.length or y + 1 >= dims.height or z >= dims.depth) return false;
-    if (world.data.get_block(x, y, z).is_solid()) return false;
-    if (world.data.get_block(x, y + 1, z).is_solid()) return false;
+    if (world.provider.get_block(x, y, z).is_solid()) return false;
+    if (world.provider.get_block(x, y + 1, z).is_solid()) return false;
     return true;
 }
 
@@ -303,6 +308,15 @@ pub fn init(
     try compress_worker.init(alloc, io);
     errdefer compress_worker.deinit();
 
+    const storage_mode: world.StorageMode = if (wcfg.streaming_pool_pages) |pages|
+        .{ .streaming = .{
+            .swap_dir = save_dir,
+            .swap_name = ".world.swap",
+            .max_pool_pages = pages,
+        } }
+    else
+        .fixed;
+
     // Existing saves restore their seed and dimensions. World storage must use
     // the raw allocator because it allocates and frees during initialization.
     try world.init(
@@ -312,8 +326,11 @@ pub fn init(
         save_dir,
         save_file_name,
         wcfg.dims(),
+        wcfg.max_load_volume,
+        wcfg.max_gen_volume,
         wcfg.seed,
         wcfg.save_format,
+        storage_mode,
     );
     log.info("World geometry: {}x{}x{}", .{ wcfg.dims().length, wcfg.dims().height, wcfg.dims().depth });
 }

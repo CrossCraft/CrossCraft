@@ -14,10 +14,8 @@
 // timestamps); LoadOutcome is filled with defaults on load.
 
 const std = @import("std");
-const b = @import("../../blocks.zig");
-const Block = b.Block;
 const WorldDims = @import("../../world_dims.zig").WorldDims;
-const WorldData = @import("../WorldData.zig");
+const WorldProvider = @import("../WorldProvider.zig").WorldProvider;
 const SaveContext = @import("../SaveFormat.zig").SaveContext;
 const LoadOutcome = @import("../SaveFormat.zig").LoadOutcome;
 
@@ -44,11 +42,11 @@ pub const ClassicDat = struct {
 
     pub fn load_world(
         _: ClassicDat,
-        _: std.mem.Allocator,
-        dims: WorldDims,
-        blocks: []Block,
+        scratch: std.mem.Allocator,
+        world: *WorldProvider,
         reader: *std.Io.Reader,
     ) !LoadOutcome {
+        const dims = world.dims();
         var saved_dims: [3]u16 = undefined;
         try reader.readSliceEndian(u16, &saved_dims, .little);
         if (!dims.matches(saved_dims)) {
@@ -66,7 +64,7 @@ pub const ClassicDat = struct {
         try reader.readSliceAll(&prefix);
         const saved_volume = std.mem.readInt(u32, &prefix, .big);
         if (saved_volume != dims.volume()) return error.UnexpectedBlockCount;
-        try WorldData.read_blocks_yzx_into(dims, blocks, reader);
+        try world.import_yzx(scratch, reader);
         return .{
             .dimensions = saved_dims,
             .seed = saved_seed[0],
