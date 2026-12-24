@@ -928,6 +928,72 @@ pub fn drain_packets(self: *Client) void {
     while (self.try_process_packet()) {}
 }
 
+pub const ReceivePollResult = union(enum) {
+    bytes: usize,
+    timeout,
+    canceled,
+    closed,
+};
+
+pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, poll_ms: i64) ReceivePollResult {
+    assert(dst.len > 0);
+    assert(poll_ms > 0);
+    if (comptime caps.network.afd_sockets) {
+        // Threaded's receiveTimeout always fails with ConcurrencyUnavailable
+        // on Windows sockets, so let AFD enforce the poll timeout instead.
+        const windows = std.os.windows;
+        const NtStatus = @field(windows, "NTSTATUS");
+        var poll: extern struct {
+            timeout: i64,
+            handle_count: u32,
+            exclusive: u32,
+            handle: std.Io.net.Socket.Handle,
+            events: u32,
+            status: NtStatus,
+        } = .{
+            .timeout = -poll_ms * 10_000,
+            .handle_count = 1,
+            .exclusive = 0,
+            .handle = stream.socket.handle,
+            .events = 0x01 | 0x08 | 0x10, // AFD_POLL_RECEIVE | DISCONNECT | ABORT
+            .status = @field(NtStatus, "SUCCESS"),
+        };
+        const poll_bytes = std.mem.asBytes(&poll);
+        const polled = io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
+            .code = @field(@field(@field(windows, "IOCTL"), "AFD"), "POLL"),
+            .in = poll_bytes,
+            .out = poll_bytes,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+            else => .closed,
+        };
+        switch (polled.device_io_control.u.Status) {
+            @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) return .timeout,
+            else => return .closed,
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+            else => .closed,
+        };
+        const n = (read.net_read catch return .closed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .real } };
+    const msg = stream.socket.receiveTimeout(io, dst, timeout) catch |err| switch (err) {
+        error.Timeout => return .timeout,
+        error.Canceled => return .canceled,
+        else => return .closed,
+    };
+    return if (msg.data.len == 0) .closed else .{ .bytes = msg.data.len };
+}
+
 /// Drain outbound packets between reads on this client's connection thread.
 pub fn read_loop(self: *Client) void {
     const stream = self.stream orelse {
@@ -981,66 +1047,15 @@ pub fn read_loop(self: *Client) void {
         in_len = remaining;
         assert(in_len < inbuf.len);
 
-        const recv_poll_ms = 25;
-        const recv_poll_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(recv_poll_ms), .clock = .real } };
-
-        const received: usize = if (comptime caps.network.afd_sockets) recv: {
-            // Threaded's receiveTimeout always fails with ConcurrencyUnavailable
-            // on Windows sockets, so let FD enforce the poll timeout instead.
-            const windows = std.os.windows;
-            const NtStatus = @field(windows, "NTSTATUS");
-            var poll: extern struct {
-                timeout: i64,
-                handle_count: u32,
-                exclusive: u32,
-                handle: std.Io.net.Socket.Handle,
-                events: u32,
-                status: NtStatus,
-            } = .{
-                .timeout = -recv_poll_ms * 10_000,
-                .handle_count = 1,
-                .exclusive = 0,
-                .handle = stream.socket.handle,
-                .events = 0x01 | 0x08 | 0x10, // AFD_POLL_RECEIVE | DISCONNECT | ABORT
-                .status = @field(NtStatus, "SUCCESS"),
-            };
-            const poll_bytes = std.mem.asBytes(&poll);
-            const polled = Server.io.operate(.{ .device_io_control = .{
-                .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
-                .code = @field(@field(@field(windows, "IOCTL"), "AFD"), "POLL"),
-                .in = poll_bytes,
-                .out = poll_bytes,
-            } }) catch return;
-            switch (polled.device_io_control.u.Status) {
-                @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) continue,
-                else => {
-                    self.mark_closed();
-                    return;
-                },
-            }
-
-            var bufs = [_][]u8{inbuf[in_len..]};
-            const read = Server.io.operate(.{ .net_read = .{
-                .socket_handle = stream.socket.handle,
-                .data = &bufs,
-            } }) catch return;
-            break :recv (read.net_read catch {
-                self.mark_closed();
-                return;
-            }).data_len;
-        } else (stream.socket.receiveTimeout(Server.io, inbuf[in_len..], recv_poll_timeout) catch |err| switch (err) {
-            error.Timeout => continue,
-            error.Canceled => return,
-            else => {
+        switch (receive_poll(Server.io, stream, inbuf[in_len..], 25)) {
+            .bytes => |n| in_len += n,
+            .timeout => continue,
+            .canceled => return,
+            .closed => {
                 self.mark_closed();
                 return;
             },
-        }).data.len;
-        if (received == 0) {
-            self.mark_closed();
-            return;
         }
-        in_len += received;
     }
 }
 

@@ -13,13 +13,12 @@ const plugins = @import("plugins/Plugins.zig");
 const Host = @import("plugins/Host.zig");
 const Math = @import("math");
 
-const assert = std.debug.assert;
-
 const Util = ae.Util;
 const Engine = ae.Engine;
 const State = ae.Core.State;
 
 const Server = core.Server;
+const TcpServer = core.TcpServer;
 const CompressWorker = core.CompressWorker;
 const outbound_queue = core.OutboundQueue;
 
@@ -28,41 +27,10 @@ const log = std.log.scoped(.server);
 const ServerPort: u16 = 25565;
 const HeartbeatIntervalMs: i64 = 45_000;
 const SaltAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const LoginFrameLen: usize = 131;
-
-const ConnectionState = enum {
-    free,
-    pending,
-    ready,
-    active,
-    failed,
-};
-
-const ConnectionData = struct {
-    stream: std.Io.net.Stream,
-    reader: std.Io.net.Stream.Reader,
-    writer: std.Io.net.Stream.Writer,
-    read_buffer: [4096]u8,
-    write_buffer: [4096]u8,
-    // Only the connection worker writes to the socket; producers enqueue here.
-    out_queue: outbound_queue.OutboundQueue,
-    transport: std.atomic.Value(Server.Client.TransportState),
-    ip: [Server.Client.ip_str_len:0]u8,
-    closed: bool = false,
-};
-
-// Stable addresses preserve prefetched bytes when a pending login is admitted.
-const ConnectionSlot = struct {
-    data: ConnectionData = undefined,
-    state: ConnectionState = .free,
-    worker_done: bool = true,
-    login: Server.LoginRequest = undefined,
-    player_handle: ?Server.PlayerHandle = null,
-};
 
 // C signal handlers cannot carry context.
 var global_engine: ?*Engine = null;
-var global_listener: ?*std.Io.net.Server = null;
+var global_tcp: ?*TcpServer = null;
 
 var stdout_buf: [512]u8 = undefined;
 var stdout_writer: std.Io.File.Writer = undefined;
@@ -71,10 +39,8 @@ var stdout_mutex: std.Io.Mutex = .init;
 const ServerState = @This();
 
 inited: bool = false,
-connection_pool: []ConnectionSlot,
-connections_mutex: std.Io.Mutex,
 tasks: std.Io.Group,
-listener: std.Io.net.Server,
+tcp: TcpServer,
 server_config: ServerConfig,
 directories: [ServerConfig.max_heartbeat_urls]Authentication.Directory,
 heartbeat_users: std.atomic.Value(u32),
@@ -103,7 +69,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     const alloc = engine.allocator(.user);
 
     self.tasks = .init;
-    self.connections_mutex = .init;
+    self.tcp = .{};
     self.heartbeat_users = .init(0);
     stdout_mutex = .init;
 
@@ -183,11 +149,6 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         self.plugin_manager = null;
     }
 
-    const pending_len: usize = @intCast(self.server_config.max_pending_logins);
-    self.connection_pool = try alloc.alloc(ConnectionSlot, Server.MaxPlayers + pending_len);
-    errdefer alloc.free(self.connection_pool);
-    for (self.connection_pool) |*slot| slot.* = .{};
-
     self.backup = Backup.init(engine.io, self.server_config.autosave_seconds);
 
     engine.report();
@@ -198,11 +159,21 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     log.info("Starting server on port {d}", .{ServerPort});
 
-    const server_ip = try std.Io.net.IpAddress.parseIp4("0.0.0.0", ServerPort);
-    self.listener = try server_ip.listen(engine.io, .{ .reuse_address = true });
-    errdefer self.listener.deinit(engine.io);
-    global_listener = &self.listener;
-    errdefer global_listener = null;
+    try self.tcp.start(alloc, engine.io, .{
+        .port = ServerPort,
+        .max_active = Server.MaxPlayers,
+        .max_pending = @intCast(self.server_config.max_pending_logins),
+        .max_connections_per_ip = @intCast(self.server_config.max_connections_per_ip),
+        .login_timeout_ms = self.server_config.login_timeout_ms,
+        .out_queue_bytes = outbound_queue.out_queue_bytes,
+    }, .{
+        .ctx = self,
+        .authorize_login = authorize_standalone_login,
+    });
+    errdefer self.tcp.stop(null);
+
+    global_tcp = &self.tcp;
+    errdefer global_tcp = null;
 
     const stdout_file = std.Io.File.stdout();
     stdout_writer = stdout_file.writer(engine.io, &stdout_buf);
@@ -214,15 +185,9 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         Server.on_command = null;
         Server.on_client_ready = null;
     }
-    errdefer {
-        self.tasks.cancel(engine.io);
-        for (self.connection_pool) |*slot| {
-            if (slot.state != .free) release_slot_locked(slot, engine);
-        }
-    }
+    errdefer self.tasks.cancel(engine.io);
 
     try self.tasks.concurrent(engine.io, Backup.loop, .{ &self.backup, engine });
-    try self.tasks.concurrent(engine.io, accept_loop, .{ self, engine });
     if (self.server_config.heartbeat.count > 0) {
         self.tasks.concurrent(engine.io, heartbeat_loop, .{ self, engine }) catch |err| {
             log.err("Failed to start heartbeat sender: {}", .{err});
@@ -232,6 +197,27 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     try self.tasks.concurrent(engine.io, console_loop, .{ self, engine });
     self.inited = true;
+}
+
+fn authorize_standalone_login(ctx: ?*anyopaque, request: Server.LoginRequest) TcpServer.LoginPolicy {
+    const self: *ServerState = @ptrCast(@alignCast(ctx.?));
+    const name = Server.Client.login_name(request) catch unreachable;
+    const policy = Accounts.lookup(name.value[0..name.len]);
+    if (Authentication.denial(&policy)) |reason| return .{ .reject = reason };
+
+    // Verify before admission so forged logins never receive the world.
+    const source: ?u8 = if (self.server_config.auth != .online) null else switch (Authentication.vouch(name.value[0..name.len], &request.key, &policy)) {
+        .source => |directory| directory,
+        .rejected => |reason| {
+            log.info("Rejecting unverified login for {s}", .{name.value[0..name.len]});
+            return .{ .reject = reason };
+        },
+    };
+    return .{ .allow = .{
+        .is_op = policy.op,
+        .requires_auth = self.server_config.auth == .local,
+        .auth_source = source,
+    } };
 }
 
 fn dispatch_player_command(client: *Server.Client, line: []const u8) void {
@@ -351,15 +337,14 @@ fn write_without_color_codes(writer: *std.Io.Writer, line: []const u8) std.Io.Wr
     try writer.writeAll(line[start..]);
 }
 
-fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
+fn tick(ctx: *anyopaque, _: *Engine) anyerror!void {
     var self = Util.ctx_to_self(ServerState, ctx);
 
     self.host.deadline_ms = Server.Client.now_ms() + drain_budget_ms;
     self.host.drain();
     if (self.plugin_manager) |manager| manager.tick();
     Server.tick();
-    self.reap_finished_connections(engine);
-    self.promote_ready_logins(engine);
+    self.tcp.tick();
 
     if (self.server_config.heartbeat.count > 0) {
         self.heartbeat_users.store(count_initialized_users(), .release);
@@ -368,287 +353,6 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
 fn update(_: *anyopaque, _: *Engine, _: f32, _: *const Util.BudgetContext) anyerror!void {}
 fn draw(_: *anyopaque, _: *Engine, _: f32, _: *const Util.BudgetContext) anyerror!void {}
-
-const PendingReservation = union(enum) {
-    accepted: *ConnectionSlot,
-    pending_full,
-    ip_limited,
-};
-
-fn slot_ip(slot: *const ConnectionSlot) []const u8 {
-    assert(slot.state != .free);
-    return std.mem.sliceTo(slot.data.ip[0..], 0);
-}
-
-fn reserve_pending_slot_locked(
-    self: *ServerState,
-    conn: std.Io.net.Stream,
-    ip: []const u8,
-    io: std.Io,
-) PendingReservation {
-    var ip_count: usize = 0;
-    var pending_count: usize = 0;
-    for (self.connection_pool) |*slot| {
-        if (slot.state == .free) continue;
-        if (std.mem.eql(u8, slot_ip(slot), ip)) ip_count += 1;
-        if (slot.state != .active) pending_count += 1;
-    }
-    if (ip_count >= self.server_config.max_connections_per_ip) return .ip_limited;
-    if (pending_count >= self.server_config.max_pending_logins) return .pending_full;
-
-    const slot = for (self.connection_pool) |*candidate| {
-        if (candidate.state == .free) break candidate;
-    } else return .pending_full;
-
-    assert(slot.worker_done);
-    assert(slot.player_handle == null);
-
-    slot.* = .{
-        .data = .{
-            .stream = conn,
-            .reader = undefined,
-            .writer = undefined,
-            .read_buffer = undefined,
-            .write_buffer = undefined,
-            .out_queue = .{},
-            .transport = .init(.open),
-            .ip = std.mem.zeroes([Server.Client.ip_str_len:0]u8),
-        },
-        .state = .pending,
-        .worker_done = false,
-    };
-    const ip_len = Math.min(ip.len, Server.Client.ip_str_len);
-    @memcpy(slot.data.ip[0..ip_len], ip[0..ip_len]);
-    slot.data.reader = std.Io.net.Stream.Reader.init(conn, io, &slot.data.read_buffer);
-    slot.data.writer = std.Io.net.Stream.Writer.init(conn, io, &slot.data.write_buffer);
-
-    return .{ .accepted = slot };
-}
-
-fn release_slot_locked(slot: *ConnectionSlot, engine: *Engine) void {
-    assert(slot.state != .free);
-    assert(slot.worker_done);
-    if (!slot.data.closed) {
-        slot.data.stream.close(engine.io);
-        slot.data.closed = true;
-    }
-    if (slot.data.out_queue.buf.len > 0) {
-        engine.allocator(.user).free(slot.data.out_queue.buf);
-        slot.data.out_queue = .{};
-    }
-    slot.data.transport.store(.closed, .release);
-    slot.player_handle = null;
-    slot.state = .free;
-    slot.worker_done = true;
-}
-
-fn reject_slot_locked(slot: *ConnectionSlot, engine: *Engine, reason: []const u8) void {
-    // A pending worker must finish before the host writes on its socket.
-    assert(slot.worker_done);
-    assert(slot.player_handle == null);
-    if (slot.data.closed) return;
-    core.protocol.send_disconnect_to_client(&slot.data.writer.interface, reason) catch {};
-    slot.data.stream.close(engine.io);
-    slot.data.closed = true;
-    slot.data.transport.store(.closed, .release);
-}
-
-fn finish_worker(self: *ServerState, slot: *ConnectionSlot, engine: *Engine) void {
-    self.connections_mutex.lockUncancelable(engine.io);
-    defer self.connections_mutex.unlock(engine.io);
-
-    if (slot.state == .pending) slot.state = .failed;
-    assert(slot.state != .free);
-    assert(!slot.worker_done);
-    slot.worker_done = true;
-}
-
-fn reap_finished_connections(self: *ServerState, engine: *Engine) void {
-    self.connections_mutex.lockUncancelable(engine.io);
-    defer self.connections_mutex.unlock(engine.io);
-
-    for (self.connection_pool, 0..) |*slot, index| {
-        if (!slot.worker_done) continue;
-        switch (slot.state) {
-            .failed => release_slot_locked(slot, engine),
-            .active => {
-                if (slot.data.transport.load(.acquire) != .closed) continue;
-                log.info("Connection in slot {d} disconnected", .{index});
-                if (slot.player_handle) |handle| Server.remove_client(handle);
-                release_slot_locked(slot, engine);
-            },
-            else => {},
-        }
-    }
-}
-
-fn promote_ready_logins(self: *ServerState, engine: *Engine) void {
-    self.connections_mutex.lockUncancelable(engine.io);
-    defer self.connections_mutex.unlock(engine.io);
-
-    var active_count: usize = 0;
-    for (self.connection_pool) |*slot| {
-        if (slot.state == .active) active_count += 1;
-    }
-    for (self.connection_pool, 0..) |*slot, index| {
-        if (slot.state != .ready or !slot.worker_done) continue;
-        assert(active_count <= Server.MaxPlayers);
-        assert(slot.player_handle == null);
-        assert(slot.data.out_queue.buf.len == 0);
-        assert(!slot.data.closed);
-        if (active_count == Server.MaxPlayers) {
-            log.info("&4Server full, rejecting completed login", .{});
-            reject_slot_locked(slot, engine, "Server is full!");
-            release_slot_locked(slot, engine);
-            continue;
-        }
-
-        const name = Server.Client.login_name(slot.login) catch unreachable;
-        const policy = Accounts.lookup(name.value[0..name.len]);
-        if (Authentication.denial(&policy)) |reason| {
-            reject_slot_locked(slot, engine, reason);
-            release_slot_locked(slot, engine);
-            continue;
-        }
-        // Verify before admission so forged logins never receive the world.
-        const source: ?u8 = if (self.server_config.auth != .online) null else switch (Authentication.vouch(name.value[0..name.len], &slot.login.key, &policy)) {
-            .source => |directory| directory,
-            .rejected => |reason| {
-                log.info("Rejecting unverified login for {s}", .{name.value[0..name.len]});
-                reject_slot_locked(slot, engine, reason);
-                release_slot_locked(slot, engine);
-                continue;
-            },
-        };
-
-        // Pending sockets do not need an outbound queue until admission.
-        slot.data.out_queue.buf = engine.allocator(.user).alloc(u8, outbound_queue.out_queue_bytes) catch {
-            log.err("Failed to allocate outbound queue, rejecting completed login", .{});
-            reject_slot_locked(slot, engine, "Server error, try again");
-            release_slot_locked(slot, engine);
-            continue;
-        };
-
-        const admission = Server.admit_login(
-            &slot.data.reader.interface,
-            &slot.data.writer.interface,
-            &slot.data.transport,
-            &slot.data.out_queue,
-            &slot.data.stream,
-            slot_ip(slot),
-            policy.op,
-            self.server_config.auth == .local,
-            slot.login,
-        );
-        const client = switch (admission) {
-            .rejected => |reason| {
-                log.info("Rejecting completed login: {s}", .{reason});
-                reject_slot_locked(slot, engine, reason);
-                release_slot_locked(slot, engine);
-                continue;
-            },
-            .accepted => |accepted| accepted,
-        };
-        client.auth_source = source;
-
-        active_count += 1;
-        slot.state = .active;
-        slot.worker_done = false;
-        slot.player_handle = .{ .id = @intCast(client.id), .generation = client.generation };
-
-        self.tasks.concurrent(engine.io, client_login_loop, .{ self, slot, client, engine }) catch {
-            log.err("Failed to spawn login task for slot {d}", .{index});
-            client.mark_closed();
-            slot.worker_done = true;
-        };
-    }
-}
-
-fn wait_for_login_frame(reader: *std.Io.Reader) std.Io.Reader.Error!void {
-    _ = try reader.peek(LoginFrameLen);
-}
-
-fn wait_for_login_timeout(io: std.Io, timeout_ms: u32) std.Io.Cancelable!void {
-    try io.sleep(.{ .nanoseconds = @as(i96, timeout_ms) * std.time.ns_per_ms }, .real);
-}
-
-const LoginRaceResult = union(enum) {
-    read: std.Io.Reader.Error!void,
-    timeout: std.Io.Cancelable!void,
-};
-
-fn pending_login_loop(self: *ServerState, slot: *ConnectionSlot, engine: *Engine) std.Io.Cancelable!void {
-    defer finish_worker(self, slot, engine);
-
-    const LoginSelect = std.Io.Select(LoginRaceResult);
-    var result_buffer: [2]LoginRaceResult = undefined;
-    var select = LoginSelect.init(engine.io, &result_buffer);
-    defer select.cancelDiscard();
-
-    select.concurrent(.read, wait_for_login_frame, .{&slot.data.reader.interface}) catch |err| {
-        log.err("Failed to schedule pending login read: {}", .{err});
-        return;
-    };
-    select.concurrent(.timeout, wait_for_login_timeout, .{ engine.io, self.server_config.login_timeout_ms }) catch |err| {
-        log.err("Failed to schedule pending login timeout: {}", .{err});
-        return;
-    };
-
-    const result = try select.await();
-    switch (result) {
-        .read => |read_result| {
-            read_result catch |err| {
-                log.info("Pending login read failed: {}", .{err});
-                return;
-            };
-
-            const frame = slot.data.reader.interface.peek(LoginFrameLen) catch |err| {
-                log.info("Pending login frame disappeared: {}", .{err});
-                return;
-            };
-            const request = Server.parse_login_frame(frame) catch |err| {
-                log.info("Rejecting malformed login: {}", .{err});
-                return;
-            };
-            slot.data.reader.interface.toss(LoginFrameLen);
-
-            self.connections_mutex.lockUncancelable(engine.io);
-            if (slot.state == .pending) {
-                slot.login = request;
-                slot.state = .ready;
-            }
-            self.connections_mutex.unlock(engine.io);
-        },
-        .timeout => |timeout_result| {
-            timeout_result catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-            };
-            log.info("Pending login timed out after {d} ms", .{self.server_config.login_timeout_ms});
-        },
-    }
-}
-
-fn client_login_loop(
-    self: *ServerState,
-    slot: *ConnectionSlot,
-    client: *Server.Client,
-    engine: *Engine,
-) std.Io.Cancelable!void {
-    defer finish_worker(self, slot, engine);
-
-    client.finish_login() catch |err| switch (err) {
-        error.Canceled => {
-            client.mark_closed();
-            return error.Canceled;
-        },
-        else => {
-            client.mark_closed();
-            log.info("Login failed: {}", .{err});
-            return;
-        },
-    };
-    client.read_loop();
-}
 
 fn generate_salt(io: std.Io, out: *[16]u8) !void {
     var random_bytes: [32]u8 = undefined;
@@ -713,14 +417,8 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.tasks.cancel(engine.io);
     log.info("Shutting down server...", .{});
 
-    self.connections_mutex.lockUncancelable(engine.io);
-    for (self.connection_pool) |*slot| {
-        if (slot.state != .free) release_slot_locked(slot, engine);
-    }
-    self.connections_mutex.unlock(engine.io);
-
-    global_listener = null;
-    self.listener.deinit(engine.io);
+    global_tcp = null;
+    self.tcp.stop(null);
 
     if (self.plugin_manager) |manager| manager.deinit();
     self.plugin_manager = null;
@@ -737,65 +435,10 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
 
     CompressWorker.deinit();
 
-    engine.allocator(.user).free(self.connection_pool);
-
     Server.on_broadcast_chat = null;
     Server.on_command = null;
     Server.on_client_ready = null;
     global_engine = null;
-}
-
-fn reject_connection(conn: std.Io.net.Stream, engine: *Engine, reason: []const u8) void {
-    var write_buf: [128]u8 = undefined;
-    var writer = std.Io.net.Stream.Writer.init(conn, engine.io, &write_buf);
-    core.protocol.send_disconnect_to_client(&writer.interface, reason) catch {};
-    conn.close(engine.io);
-}
-
-fn accept_loop(self: *ServerState, engine: *Engine) std.Io.Cancelable!void {
-    while (engine.running) {
-        var conn = self.listener.accept(engine.io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => {
-                if (!engine.running) return;
-                log.err("Error accepting connection: {}", .{err});
-                continue;
-            },
-        };
-        if (!engine.running) {
-            conn.close(engine.io);
-            return;
-        }
-        log.info("Client connected: {}", .{conn.socket.address});
-
-        var ip_buf: [Server.Client.ip_str_len]u8 = undefined;
-        const ip = format_ip(conn.socket.address, &ip_buf);
-
-        self.connections_mutex.lockUncancelable(engine.io);
-        const reservation = self.reserve_pending_slot_locked(conn, ip, engine.io);
-        self.connections_mutex.unlock(engine.io);
-
-        switch (reservation) {
-            .accepted => |slot| {
-                log.info("Staging pending login from {s}", .{ip});
-                self.tasks.concurrent(engine.io, pending_login_loop, .{ self, slot, engine }) catch |err| {
-                    log.err("Failed to spawn pending-login task: {}", .{err});
-                    self.connections_mutex.lockUncancelable(engine.io);
-                    slot.worker_done = true; // No worker acquired this reservation.
-                    release_slot_locked(slot, engine);
-                    self.connections_mutex.unlock(engine.io);
-                };
-            },
-            .pending_full => {
-                log.info("Pending-login pool full; rejecting {s}", .{ip});
-                reject_connection(conn, engine, "Server is busy, try again");
-            },
-            .ip_limited => {
-                log.info("Connection limit reached for {s}", .{ip});
-                reject_connection(conn, engine, "Too many connections from your IP");
-            },
-        }
-    }
 }
 
 fn console_loop(self: *ServerState, engine: *Engine) std.Io.Cancelable!void {
@@ -848,8 +491,9 @@ fn install_signal_handlers() void {
         const handler = struct {
             fn handler(_: Dword) callconv(.winapi) Bool {
                 if (global_engine) |e| e.quit();
-                if (global_listener) |l| {
-                    _ = ws2_shutdown(l.socket.handle, 2);
+                if (global_tcp) |t| {
+                    t.request_stop();
+                    _ = ws2_shutdown(t.listener.socket.handle, 2);
                 }
                 return Bool.fromBool(true);
             }
@@ -861,8 +505,9 @@ fn install_signal_handlers() void {
             fn handler(_: Signal) callconv(.c) void {
                 if (global_engine) |e| e.quit();
                 // Shutdown the listener socket to unblock accept().
-                if (global_listener) |l| {
-                    _ = std.posix.system.shutdown(l.socket.handle, 2);
+                if (global_tcp) |t| {
+                    t.request_stop();
+                    _ = std.posix.system.shutdown(t.listener.socket.handle, 2);
                 }
             }
         }.handler;
@@ -895,37 +540,4 @@ test "console color stripping preserves literal ampersands" {
         try write_without_color_codes(&writer, case.input);
         try std.testing.expectEqualStrings(case.expected, writer.buffered());
     }
-}
-
-test "pending connection limits include ready and failed logins and active IPs" {
-    var pool: [3]ConnectionSlot = @splat(.{});
-    var self: ServerState = undefined;
-    self.connection_pool = &pool;
-    self.server_config = try ServerConfig.parse("max-pending-logins:1\nmax-connections-per-ip:1\n", 0);
-    const io = std.testing.io;
-    const stream: std.Io.net.Stream = undefined;
-
-    const first = self.reserve_pending_slot_locked(stream, "203.0.113.1", io).accepted;
-    try std.testing.expectEqualStrings("203.0.113.1", slot_ip(first));
-    try std.testing.expect(!first.worker_done);
-    try std.testing.expectEqual(.ip_limited, self.reserve_pending_slot_locked(stream, "203.0.113.1", io));
-    for ([_]ConnectionState{ .pending, .ready, .failed }) |state_| {
-        first.state = state_;
-        try std.testing.expectEqual(.pending_full, self.reserve_pending_slot_locked(stream, "203.0.113.2", io));
-    }
-
-    first.state = .active;
-    try std.testing.expectEqual(.ip_limited, self.reserve_pending_slot_locked(stream, "203.0.113.1", io));
-    const second = self.reserve_pending_slot_locked(stream, "203.0.113.2", io).accepted;
-    try std.testing.expect(first != second);
-    try std.testing.expectEqualStrings("203.0.113.1", slot_ip(first));
-    try std.testing.expectEqual(.pending_full, self.reserve_pending_slot_locked(stream, "203.0.113.3", io));
-}
-
-fn format_ip(address: std.Io.net.IpAddress, buffer: *[Server.Client.ip_str_len]u8) []const u8 {
-    const bytes = switch (address) {
-        .ip4 => |ip| ip.bytes,
-        .ip6 => return "",
-    };
-    return std.fmt.bufPrint(buffer, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] }) catch unreachable;
 }

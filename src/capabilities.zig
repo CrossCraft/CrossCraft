@@ -39,6 +39,9 @@ pub const MemoryProfile = struct {
     chunk_pool_pages: u32,
     lod_near_radius_blocks: u32,
     max_world_volume: u32,
+    lan_max_remote_players: u8,
+    lan_max_pending_logins: u8,
+    lan_out_queue_bytes: u32,
 
     init_render: u32,
     init_audio: u32,
@@ -56,6 +59,9 @@ const desktop_profile: MemoryProfile = .{
     .chunk_pool_pages = 2048,
     .lod_near_radius_blocks = 96,
     .max_world_volume = 32 * MB,
+    .lan_max_remote_players = 15,
+    .lan_max_pending_logins = 4,
+    .lan_out_queue_bytes = 256 * KB,
     .init_render = 8 * MB,
     .init_audio = 2 * MB,
     .init_user = 74 * MB,
@@ -71,6 +77,9 @@ const web_profile: MemoryProfile = .{
     .chunk_pool_pages = 1024,
     .lod_near_radius_blocks = 96,
     .max_world_volume = 32 * MB,
+    .lan_max_remote_players = 0,
+    .lan_max_pending_logins = 0,
+    .lan_out_queue_bytes = 0,
     .init_audio = desktop_profile.init_audio,
     .init_user = desktop_profile.init_user,
     // Comptime arithmetic rejects pools larger than the total.
@@ -95,6 +104,9 @@ const psp_phat_profile: MemoryProfile = .{
     .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 0, // Always opaque leaves
     .max_world_volume = 8 * MB,
+    .lan_max_remote_players = 3,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 2 * MB,
     .init_audio = 1 * MB,
     .init_user = 15 * MB,
@@ -110,6 +122,9 @@ const psp_slim_profile: MemoryProfile = .{
     .chunk_pool_pages = 384,
     .lod_near_radius_blocks = 28,
     .max_world_volume = 16 * MB,
+    .lan_max_remote_players = 7,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
     .init_user = 30 * MB,
@@ -125,6 +140,9 @@ const old_3ds_profile: MemoryProfile = .{
     .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 28,
     .max_world_volume = 16 * MB,
+    .lan_max_remote_players = 7,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
     .init_user = 26 * MB,
@@ -153,6 +171,8 @@ comptime {
             @compileError("init pools exceed total_memory_mb");
         if (profile.max_world_volume > 32 * MB)
             @compileError("max_world_volume exceeds representable world limit");
+        if (profile.lan_max_remote_players > 0 and profile.lan_out_queue_bytes < 4 * KB)
+            @compileError("lan_out_queue_bytes too small for world chunks");
     }
 }
 

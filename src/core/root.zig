@@ -5,6 +5,7 @@ pub const zb = @import("protocol");
 pub const physics = @import("physics.zig");
 
 pub const Server = @import("server.zig");
+pub const TcpServer = @import("tcp_server.zig");
 pub const Client = @import("client.zig");
 pub const World = @import("world.zig");
 pub const CompressWorker = @import("compress_worker.zig");
