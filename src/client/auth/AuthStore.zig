@@ -69,6 +69,10 @@ pub const Store = struct {
         return self.username_len > 0;
     }
 
+    pub fn crosscraft_username(self: *const Store) ?[]const u8 {
+        return if (self.has_crosscraft_account()) self.username() else null;
+    }
+
     pub fn keypair(self: *const Store) !?Ed25519.KeyPair {
         if (!self.has_seed) return null;
         return try Ed25519.KeyPair.generateDeterministic(self.seed);
@@ -76,9 +80,12 @@ pub const Store = struct {
 
     /// Generates and persists a fresh Ed25519 seed on first use via the
     /// platform CSPRNG; fails loudly if cryptographic entropy is unavailable.
-    pub fn ensure_keypair(self: *Store, io: std.Io, dir: std.Io.Dir) !Ed25519.KeyPair {
+    pub fn ensure_public_key(self: *Store, io: std.Io, dir: std.Io.Dir) !Ed25519.PublicKey {
         if (self.has_seed) {
-            return try Ed25519.KeyPair.generateDeterministic(self.seed);
+            var kp = try Ed25519.KeyPair.generateDeterministic(self.seed);
+            defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+
+            return kp.public_key;
         }
 
         var seed: [seed_len]u8 = undefined;
@@ -91,7 +98,7 @@ pub const Store = struct {
                 error.IdentityElement => continue,
             };
         } else return error.EntropyUnavailable;
-        errdefer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+        defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
 
         self.seed = seed;
         self.has_seed = true;
@@ -102,7 +109,7 @@ pub const Store = struct {
 
         try self.save(io, dir);
         assert(self.has_seed);
-        return kp;
+        return kp.public_key;
     }
 
     pub fn mark_crosscraft_linked(self: *Store, io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
@@ -134,7 +141,21 @@ pub const Store = struct {
         if (self.provider == .crosscraft) self.provider = .none;
         assert(!self.has_crosscraft_account());
 
-        try self.save(io, dir);
+        self.save(io, dir) catch |err| {
+            // If storage is full and no other credentials remain, deleting auth.dat still persists unlinking.
+            if (self.provider == .none and !self.has_seed) {
+                dir.deleteFile(io, file_name) catch |del_err| switch (del_err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+                if (comptime !ae.Core.Io.rename_replaces_destination) {
+                    dir.deleteFile(io, backup_file_name) catch {};
+                    dir.deleteFile(io, tmp_file_name) catch {};
+                }
+                return;
+            }
+            return err;
+        };
     }
 
     pub fn load(self: *Store, io: std.Io, dir: std.Io.Dir) !void {

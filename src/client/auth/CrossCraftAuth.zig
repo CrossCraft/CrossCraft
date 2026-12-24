@@ -240,7 +240,7 @@ pub fn request_join(io: std.Io, endpoint: Endpoint, kp: *const Ed25519.KeyPair, 
     return error.AuthRejected;
 }
 
-pub fn link_start(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkStartOutcome {
+pub fn link_start(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey, cancel: ?*CancelToken) !LinkStartOutcome {
     const pk_hex = AuthStore.public_key_hex(pk);
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/api/v1/link/start?pk={s}", .{pk_hex});
@@ -250,6 +250,9 @@ pub fn link_start(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkSt
         .host = endpoint.host,
         .port = endpoint.port,
         .path = path,
+        .connect_timeout_ms = 3_000,
+        .read_timeout_ms = 5_000,
+        .cancel = cancel,
     }, &body_buf);
 
     switch (response.status) {
@@ -275,7 +278,7 @@ pub fn link_start(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkSt
     }
 }
 
-pub fn link_poll(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkPollOutcome {
+pub fn link_poll(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey, cancel: ?*CancelToken) !LinkPollOutcome {
     const pk_hex = AuthStore.public_key_hex(pk);
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/api/v1/link/poll?pk={s}", .{pk_hex});
@@ -285,6 +288,9 @@ pub fn link_poll(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkPol
         .host = endpoint.host,
         .port = endpoint.port,
         .path = path,
+        .connect_timeout_ms = 3_000,
+        .read_timeout_ms = 5_000,
+        .cancel = cancel,
     }, &body_buf);
 
     switch (response.status) {

@@ -15,6 +15,7 @@ pub const Widget = enum(u16) {
     refresh = 2,
     back = 3,
     list = 4,
+    account = 5,
     _,
 };
 
@@ -28,6 +29,7 @@ pub const Status = enum {
 pub const Result = union(enum) {
     none,
     direct_connect,
+    account,
     refresh,
     back,
     select: u8,
@@ -52,9 +54,9 @@ pub fn wid_for_row(i: u8) WidgetId {
     return widget_id.raw(row_base + @as(u16, i));
 }
 
-pub fn run(ui: *Ui, entries: []const Entry, status: Status) Result {
+pub fn run(ui: *Ui, entries: []const Entry, status: Status, account_name: ?[]const u8) Result {
     assert(entries.len <= max_servers);
-    var col = ui.stack(.{ .axis = .vertical, .anchor = .middle_center, .cross_align = .center, .gap = 6 });
+    var col = ui.stack(.{ .axis = .vertical, .anchor = .middle_center, .cross_align = .center, .gap = 4 });
     var result: Result = .none;
 
     ui.label("Multiplayer");
@@ -102,7 +104,11 @@ pub fn run(ui: *Ui, entries: []const Entry, status: Status) Result {
         }
     }
 
-    ui.spacer(0, 4);
+    const account_label = if (account_name) |name|
+        ui.fmt("Account: {s}", .{name})
+    else
+        "Account: Sign In";
+    if (ui.button(wid(.account), account_label, .{}) and result == .none) result = .account;
     if (ui.button(wid(.direct_connect), "Direct Connection", .{}) and result == .none) result = .direct_connect;
     {
         var row = ui.stack(.{ .axis = .horizontal, .gap = 4 });

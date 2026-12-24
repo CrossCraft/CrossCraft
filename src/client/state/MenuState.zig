@@ -18,6 +18,8 @@ const ui_input = @import("../ui/input.zig");
 const MainMenu = @import("../ui/screens/MainMenu.zig");
 const ServerList = @import("../ui/screens/ServerList.zig");
 const DirectConnect = @import("../ui/screens/DirectConnect.zig");
+const Account = @import("../ui/screens/Account.zig");
+const LinkDevice = @import("../ui/screens/LinkDevice.zig");
 const TexturePacks = @import("../ui/screens/TexturePacks.zig");
 const SelectWorld = @import("../ui/screens/SelectWorld.zig");
 const CreateWorld = @import("../ui/screens/CreateWorld.zig");
@@ -49,6 +51,8 @@ const CompressWorker = core.CompressWorker;
 
 const log = std.log.scoped(.menu);
 const default_create_world_name = "world";
+const link_poll_interval_s: f32 = 4.0;
+const link_poll_rate_limit_s: f32 = 10.0;
 
 const embedded_pack: []const u8 =
     if (build_options.embed_pack) @embedFile("default_pack") else &.{};
@@ -58,9 +62,88 @@ pub fn transition_here(engine: *Engine) void {
     engine.transition(&next);
 }
 
-pub const ScreenId = enum { main, server_list, direct_connect, texture_packs, select_world, create_world, options, controls };
+pub const ScreenId = enum { main, server_list, direct_connect, account, link_device, texture_packs, select_world, create_world, options, controls };
 
 const MpNetState = enum { unowned, owned, releasing };
+
+const LinkTask = struct {
+    const Op = enum { start, poll };
+    const Phase = enum { idle, running, closing };
+    const Result = union(enum) {
+        code: CrossCraftAuth.LinkCode,
+        linked: CrossCraftAuth.Username,
+        pending,
+        expired,
+        rate_limited,
+        busy,
+        failed,
+    };
+
+    io: std.Io = undefined,
+    executor: ?*ae.Jobs.Executor = null,
+    job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    cancel: CrossCraftAuth.CancelToken = .{},
+    pk: AuthStore.Ed25519.PublicKey = undefined,
+    op: Op = .start,
+    phase: Phase = .idle,
+    result: Result = .failed,
+
+    fn join(self: *LinkTask) void {
+        if (self.executor) |executor| {
+            if (self.phase != .idle and !self.job.is_done()) self.cancel.cancel(self.io);
+            executor.deinit();
+            self.executor = null;
+        }
+        self.phase = .idle;
+        self.result = .failed;
+    }
+
+    fn run(context: *anyopaque) !void {
+        const self: *LinkTask = @ptrCast(@alignCast(context));
+        self.result = .failed;
+        var do_poll = self.op == .poll;
+        if (!do_poll) {
+            const start_res = CrossCraftAuth.link_start(
+                self.io,
+                CrossCraftAuth.default_endpoint,
+                self.pk,
+                &self.cancel,
+            ) catch |err| {
+                switch (err) {
+                    error.Canceled => {},
+                    else => log.warn("device link start failed: {}", .{err}),
+                }
+                return;
+            };
+            switch (start_res) {
+                .code => |code| self.result = .{ .code = code },
+                .already_linked => do_poll = true,
+                .rate_limited => self.result = .rate_limited,
+                .busy => self.result = .busy,
+            }
+        }
+        if (do_poll) {
+            const poll_res = CrossCraftAuth.link_poll(
+                self.io,
+                CrossCraftAuth.default_endpoint,
+                self.pk,
+                &self.cancel,
+            ) catch |err| {
+                switch (err) {
+                    error.Canceled => {},
+                    else => log.warn("device link poll failed: {}", .{err}),
+                }
+                return;
+            };
+            self.result = switch (poll_res) {
+                .pending => if (self.op == .poll) .pending else .failed,
+                .linked => |name| .{ .linked = name },
+                .expired => if (self.op == .poll) .expired else .failed,
+                .rate_limited => .rate_limited,
+            };
+        }
+    }
+};
 
 // Embedded in static StateStorage so the job context stays pinned until deinit joins.
 const ServerListTask = struct {
@@ -116,6 +199,8 @@ active_screen: ScreenId,
 main_ui_state: UiState,
 sl_ui_state: UiState,
 dc_ui_state: UiState,
+acct_ui_state: UiState,
+link_ui_state: UiState,
 options_ui_state: UiState,
 controls_ui_state: UiState,
 tp_ui_state: UiState,
@@ -127,6 +212,14 @@ sl_entry_count: u8,
 sl_status: ServerList.Status,
 sl_task: ServerListTask,
 mp_net: MpNetState,
+
+auth_fingerprint: ?[AuthStore.fingerprint_len]u8,
+acct_confirm_unlink: bool,
+acct_save_failed: bool,
+link_status: LinkDevice.Status,
+link_code: CrossCraftAuth.LinkCode,
+link_poll_timer: f32,
+link_task: LinkTask,
 
 dc_ip: [DirectConnect.IpMax]u8,
 dc_ip_len: u8,
@@ -219,6 +312,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.main_ui_state = .{};
     self.sl_ui_state = .{};
     self.dc_ui_state = .{};
+    self.acct_ui_state = .{};
+    self.link_ui_state = .{};
     self.options_ui_state = .{};
     self.controls_ui_state = .{};
     self.tp_ui_state = .{};
@@ -228,6 +323,13 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.sl_status = .loading;
     self.sl_task = .{};
     self.mp_net = .unowned;
+    self.auth_fingerprint = null;
+    self.acct_confirm_unlink = false;
+    self.acct_save_failed = false;
+    self.link_status = .starting;
+    self.link_code = .{};
+    self.link_poll_timer = 0;
+    self.link_task = .{};
     self.dc_ip_len = 0;
     self.dc_name_len = 0;
     self.options_rd_view = @floatFromInt(Options.capped_render_distance());
@@ -448,6 +550,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     var self = Util.ctx_to_self(@This(), ctx);
     if (!self.inited) return;
     self.sl_task.join();
+    self.link_task.join();
     if (self.mp_net != .unowned) {
         caps.networking.release();
         self.mp_net = .unowned;
@@ -459,6 +562,8 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.main_ui_state.deinit();
     self.sl_ui_state.deinit();
     self.dc_ui_state.deinit();
+    self.acct_ui_state.deinit();
+    self.link_ui_state.deinit();
     self.options_ui_state.deinit();
     self.controls_ui_state.deinit();
     self.tp_ui_state.deinit();
@@ -476,12 +581,27 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     var self = Util.ctx_to_self(@This(), ctx);
     self.time += dt;
     SoundManager.update(dt, 0, 0, 0, 0, 0);
+    const in = ui_input.build_frame(&engine.input, dt, &self.ui_repeat);
+
+    switch (self.active_screen) {
+        .main => try update_main(self, engine, &in),
+        .server_list => try update_server_list(self, engine, &in),
+        .direct_connect => try update_direct_connect(self, engine, &in),
+        .account => update_account(self, engine, &in),
+        .link_device => update_link_device(self, engine, &in),
+        .texture_packs => try update_texture_packs(self, engine, &in),
+        .select_world => try update_select_world(self, engine, &in),
+        .create_world => try update_create_world(self, engine, &in),
+        .options => try update_options(self, engine, &in),
+        .controls => try update_controls(self, engine, &in),
+    }
+    if (!self.inited) return;
+
     if (self.sl_task.executor != null and self.sl_task.job.is_done()) {
         self.sl_task.join();
         if (self.mp_net == .releasing) {
             self.sl_entry_count = 0;
-            caps.networking.release();
-            self.mp_net = .unowned;
+            self.release_mp_net_if_idle();
         } else if (self.sl_task.job.result()) {
             assert(self.sl_task.count <= self.sl_task.entries.len);
             self.sl_entry_count = self.sl_task.count;
@@ -503,19 +623,115 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             },
         }
     }
-    const in = ui_input.build_frame(&engine.input, dt, &self.ui_repeat);
-
-    switch (self.active_screen) {
-        .main => try update_main(self, engine, &in),
-        .server_list => try update_server_list(self, engine, &in),
-        .direct_connect => try update_direct_connect(self, engine, &in),
-        .texture_packs => try update_texture_packs(self, engine, &in),
-        .select_world => try update_select_world(self, engine, &in),
-        .create_world => try update_create_world(self, engine, &in),
-        .options => try update_options(self, engine, &in),
-        .controls => try update_controls(self, engine, &in),
+    if (self.link_task.phase != .idle and self.link_task.job.is_done()) {
+        assert(self.link_task.executor != null);
+        const closing = self.link_task.phase == .closing;
+        self.link_task.phase = .idle;
+        if (closing or self.active_screen != .link_device) {
+            self.link_task.join();
+            self.release_mp_net_if_idle();
+        } else {
+            const completed_op = self.link_task.op;
+            switch (self.link_task.result) {
+                .code => |code| {
+                    assert(completed_op == .start);
+                    self.link_code = code;
+                    self.link_status = .waiting;
+                    self.link_poll_timer = link_poll_interval_s;
+                },
+                .pending => {
+                    assert(completed_op == .poll);
+                    self.link_status = .waiting;
+                    self.link_poll_timer = link_poll_interval_s;
+                },
+                .linked => |name| {
+                    self.link_task.join();
+                    if (AuthStore.current.mark_crosscraft_linked(engine.io, engine.dirs.data, name.slice())) {
+                        enter_account(self);
+                    } else |err| {
+                        log.warn("failed to persist linked CrossCraft account: {}", .{err});
+                        self.fail_link(.save_failed);
+                    }
+                },
+                .expired => self.fail_link(.expired),
+                .busy => self.fail_link(.busy),
+                .rate_limited => if (completed_op == .poll) {
+                    self.link_status = .poll_rate_limited;
+                    self.link_poll_timer = link_poll_rate_limit_s;
+                } else self.fail_link(.rate_limited),
+                .failed => if (completed_op == .poll) {
+                    self.link_status = .poll_retrying;
+                    self.link_poll_timer = link_poll_interval_s;
+                } else self.fail_link(.failed),
+            }
+        }
     }
-    if (!self.inited) return;
+    if (comptime caps.networking.multiplayer) {
+        if (self.active_screen == .link_device and self.link_task.phase == .idle) {
+            const next_op: ?LinkTask.Op = switch (self.link_status) {
+                .starting => .start,
+                .waiting, .poll_retrying, .poll_rate_limited => blk: {
+                    self.link_poll_timer -= dt;
+                    break :blk if (self.link_poll_timer <= 0) .poll else null;
+                },
+                else => null,
+            };
+            if (next_op) |op| {
+                assert(self.mp_net == .owned);
+                var ready = true;
+                if (op == .start) {
+                    assert(self.link_task.executor == null);
+                    if (AuthStore.current.ensure_public_key(engine.io, engine.dirs.data)) |pk| {
+                        self.link_task.pk = pk;
+                        self.auth_fingerprint = AuthStore.fingerprint(pk);
+                    } else |err| {
+                        log.warn("failed to ensure device keypair: {}", .{err});
+                        self.auth_fingerprint = null;
+                        self.fail_link(.key_failed);
+                        ready = false;
+                    }
+                }
+                if (ready) {
+                    const started = blk: {
+                        if (self.link_task.executor == null) {
+                            self.link_task.executor = ae.Jobs.Executor.init(engine.allocator(.user), engine.io, .{
+                                .capacity = 1,
+                                .thread = .{
+                                    .name = "mp_link",
+                                    .stack_size = 64 * 1024,
+                                    .priority = .normal,
+                                },
+                            }) catch |err| {
+                                log.warn("link executor init failed: {}", .{err});
+                                break :blk false;
+                            };
+                        }
+                        self.link_task.io = engine.io;
+                        self.link_task.op = op;
+                        self.link_task.cancel = .{};
+                        self.link_task.result = .failed;
+                        self.link_task.job = .{ .context = &self.link_task, .run = LinkTask.run };
+                        self.link_task.phase = .running;
+                        self.link_task.executor.?.submit(&self.link_task.job) catch |err| {
+                            log.warn("link job submit failed: {}", .{err});
+                            self.link_task.phase = .idle;
+                            self.link_task.join();
+                            break :blk false;
+                        };
+                        break :blk true;
+                    };
+                    if (!started) {
+                        if (op == .poll) {
+                            self.link_status = .poll_retrying;
+                            self.link_poll_timer = link_poll_interval_s;
+                        } else {
+                            self.fail_link(.failed);
+                        }
+                    }
+                }
+            }
+        }
+    }
     try prepare_batches(self, engine);
 }
 
@@ -543,7 +759,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
         .server_list => {
             assert(self.sl_task.executor == null or self.sl_entry_count == 0);
             var ui = self.begin_ui(&list, &self.sl_ui_state, &none, 0);
-            _ = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status);
+            _ = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status, AuthStore.current.crosscraft_username());
             ui.end();
         },
         .direct_connect => {
@@ -553,9 +769,28 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .ip_len = &self.dc_ip_len,
                 .name = &self.dc_name,
                 .name_len = &self.dc_name_len,
-                .name_placeholder = if (AuthStore.current.has_crosscraft_account()) AuthStore.current.username() else "Player",
+                .name_placeholder = AuthStore.current.crosscraft_username() orelse "Player",
             };
             _ = DirectConnect.run(&ui, &dc);
+            ui.end();
+        },
+        .account => {
+            var ui = self.begin_ui(&list, &self.acct_ui_state, &none, 0);
+            _ = Account.run(&ui, .{
+                .username = AuthStore.current.crosscraft_username(),
+                .fingerprint = if (self.auth_fingerprint) |*fp| fp else null,
+                .confirm_unlink = self.acct_confirm_unlink,
+                .save_failed = self.acct_save_failed,
+            });
+            ui.end();
+        },
+        .link_device => {
+            var ui = self.begin_ui(&list, &self.link_ui_state, &none, 0);
+            _ = LinkDevice.run(&ui, .{
+                .status = self.link_status,
+                .code = self.link_code.slice(),
+                .fingerprint = if (self.auth_fingerprint) |*fp| fp else "",
+            });
             ui.end();
         },
         .texture_packs => {
@@ -629,21 +864,19 @@ fn update_server_list(self: *@This(), engine: *Engine, in: *const ui_input.UiInp
     assert(self.sl_task.executor == null or self.sl_entry_count == 0);
     var list: UiDrawList = .{};
     var ui = self.begin_ui(&list, &self.sl_ui_state, in, 0);
-    const result = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status);
+    const result = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status, AuthStore.current.crosscraft_username());
     ui.end();
     switch (result) {
         .none => {},
         .direct_connect => enter_direct_connect(self),
+        .account => enter_account(self),
         .refresh => self.start_server_list_fetch(engine),
         .back => {
-            // Defer network teardown until any in-flight HTTP socket closes cleanly.
-            if (self.sl_task.executor == null) {
-                if (self.mp_net != .unowned) caps.networking.release();
-                self.mp_net = .unowned;
-            } else {
-                self.sl_task.cancel.cancel(engine.io);
-                self.mp_net = .releasing;
-            }
+            assert(self.link_task.executor == null or self.link_task.phase == .closing);
+            // Defer network teardown until any in-flight HTTP sockets close cleanly.
+            if (self.sl_task.executor != null) self.sl_task.cancel.cancel(engine.io);
+            if (self.mp_net != .unowned) self.mp_net = .releasing;
+            self.release_mp_net_if_idle();
             enter_main(self);
         },
         .select => |row| {
@@ -651,8 +884,8 @@ fn update_server_list(self: *@This(), engine: *Engine, in: *const ui_input.UiInp
             assert(self.mp_net == .owned);
             const entry = &self.sl_task.entries[row];
             Session.set_server(entry.address());
-            if (AuthStore.current.has_crosscraft_account()) {
-                Session.set_username(AuthStore.current.username());
+            if (AuthStore.current.crosscraft_username()) |name| {
+                Session.set_username(name);
             } else if (self.dc_name_len > 0) {
                 Session.set_username(self.dc_name[0..self.dc_name_len]);
             } else {
@@ -706,7 +939,7 @@ fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.Ui
         .ip_len = &self.dc_ip_len,
         .name = &self.dc_name,
         .name_len = &self.dc_name_len,
-        .name_placeholder = if (AuthStore.current.has_crosscraft_account()) AuthStore.current.username() else "Player",
+        .name_placeholder = AuthStore.current.crosscraft_username() orelse "Player",
     };
     const action = DirectConnect.run(&ui, &dc);
     ui.end();
@@ -717,10 +950,8 @@ fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.Ui
             Session.set_server(self.dc_ip[0..self.dc_ip_len]);
             if (self.dc_name_len > 0) {
                 Session.set_username(self.dc_name[0..self.dc_name_len]);
-            } else if (AuthStore.current.has_crosscraft_account()) {
-                Session.set_username(AuthStore.current.username());
             } else {
-                Session.set_username("Player");
+                Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
             }
             self.mp_net = .unowned;
             Session.mode = .multiplayer;
@@ -730,6 +961,89 @@ fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.Ui
             self.active_screen = .server_list;
             self.sl_ui_state.open(ui_input.seed_focus_on_open());
         },
+    }
+}
+
+fn update_account(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.acct_ui_state, in, 0);
+    const action = Account.run(&ui, .{
+        .username = AuthStore.current.crosscraft_username(),
+        .fingerprint = if (self.auth_fingerprint) |*fp| fp else null,
+        .confirm_unlink = self.acct_confirm_unlink,
+        .save_failed = self.acct_save_failed,
+    });
+    ui.end();
+    switch (action) {
+        .none => {},
+        .link => {
+            self.active_screen = .link_device;
+            self.link_status = .starting;
+            self.link_code = .{};
+            self.link_poll_timer = 0;
+            self.link_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .unlink => {
+            if (!self.acct_confirm_unlink) {
+                self.acct_confirm_unlink = true;
+                return;
+            }
+            self.acct_confirm_unlink = false;
+            self.acct_save_failed = false;
+            AuthStore.current.clear_crosscraft_link(engine.io, engine.dirs.data) catch |err| {
+                log.warn("failed to persist cleared CrossCraft account: {}", .{err});
+                self.acct_save_failed = true;
+            };
+            self.auth_fingerprint = null;
+            self.acct_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .back => {
+            self.acct_confirm_unlink = false;
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+        },
+    }
+}
+
+fn update_link_device(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.link_ui_state, in, 0);
+    const action = LinkDevice.run(&ui, .{
+        .status = self.link_status,
+        .code = self.link_code.slice(),
+        .fingerprint = if (self.auth_fingerprint) |*fp| fp else "",
+    });
+    ui.end();
+    switch (action) {
+        .none => {},
+        .retry => {
+            self.link_status = .starting;
+            self.link_code = .{};
+            self.link_poll_timer = 0;
+            self.link_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .back => {
+            if (self.link_task.phase != .idle and !self.link_task.job.is_done()) {
+                self.link_task.cancel.cancel(engine.io);
+                self.link_task.phase = .closing;
+            } else {
+                self.link_task.join();
+            }
+            enter_account(self);
+        },
+    }
+}
+
+fn fail_link(self: *@This(), status: LinkDevice.Status) void {
+    self.link_task.join();
+    self.link_status = status;
+    self.link_ui_state.open(ui_input.seed_focus_on_open());
+}
+
+fn release_mp_net_if_idle(self: *@This()) void {
+    if (self.mp_net == .releasing and self.sl_task.executor == null and self.link_task.executor == null) {
+        caps.networking.release();
+        self.mp_net = .unowned;
     }
 }
 
@@ -896,6 +1210,22 @@ fn main_menu_options() MainMenu.Options {
 fn enter_direct_connect(self: *@This()) void {
     self.active_screen = .direct_connect;
     self.dc_ui_state.open(ui_input.seed_focus_on_open());
+}
+
+fn enter_account(self: *@This()) void {
+    self.auth_fingerprint = null;
+    self.acct_confirm_unlink = false;
+    self.acct_save_failed = false;
+    if (AuthStore.current.has_crosscraft_account()) {
+        var kp_opt = AuthStore.current.keypair() catch null;
+        if (kp_opt) |*kp| {
+            defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+
+            self.auth_fingerprint = AuthStore.fingerprint(kp.public_key);
+        }
+    }
+    self.active_screen = .account;
+    self.acct_ui_state.open(ui_input.seed_focus_on_open());
 }
 
 fn enter_texture_packs(self: *@This(), engine: *Engine) void {
