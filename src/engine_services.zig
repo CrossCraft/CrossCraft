@@ -1,8 +1,10 @@
 //! Aether adapters installed by executable hosts, never imported by Core.
 const std = @import("std");
 const ae = @import("aether");
+const capabilities = @import("capabilities");
 const core = @import("core");
 const Worker = core.CompressWorker;
+const caps = capabilities.ClientType(ae);
 
 pub fn install() void {
     Worker.scheduler = .{ .init = create, .deinit = destroy, .start = start, .submit = submit, .cancel = cancel };
@@ -123,7 +125,7 @@ fn spawn_host_thread(
         .name = name,
         .stack_size = stack_size,
         .priority = .normal,
-        .allocator = allocator,
+        .allocator = if (caps.networking.thread_uses_pool_allocator) allocator else null,
     }, run_host_thread, .{ entry, context });
     return slot;
 }

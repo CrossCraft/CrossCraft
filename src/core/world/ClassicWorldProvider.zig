@@ -17,7 +17,6 @@ const log = std.log.scoped(.world);
 const ClassicWorldProvider = @This();
 
 const default_name = "world";
-const export_buf_max_bytes: usize = 256 * 1024;
 const export_io_chunks: usize = 8;
 
 /// Synthetic outer-world pages shared across all out-of-bounds coordinates.
@@ -870,122 +869,51 @@ pub fn write_blocks_yzx(self: *ClassicWorldProvider, io: std.Io, writer: *std.Io
             }
         },
         .streaming => |*pool| {
-            const layer_bytes: usize = @as(usize, self.dims.length) * self.dims.depth;
-            assert(layer_bytes > 0 and layer_bytes <= export_buf_max_bytes);
-            const want_layers: usize = Math.min(wd.chunk_size, export_buf_max_bytes / layer_bytes);
-            assert(want_layers >= 1 and wd.chunk_size % want_layers == 0);
+            var band_storage: [wd.max_length * wd.chunk_size]u8 = undefined;
+            const band = band_storage[0..self.dims.band_len()];
+            var row_slice: [wd.chunk_size * wd.chunk_size]u8 = undefined;
 
-            // Multi-layer exports batch several Y-slices per swap read; 512x512
-            // (want_layers == 1) and OOM fallback stream one Z-band at a time
-            // from the stack with zero heap allocations.
-            const maybe_layer_buf: ?[]u8 = if (want_layers > 1)
-                self.backing_allocator.alloc(u8, want_layers * layer_bytes) catch null
-            else
-                null;
+            for (0..self.dims.chunks_y) |cy| {
+                for (0..wd.chunk_size) |ly| {
+                    const page_slice_off: usize = ly << (2 * wd.log2_chunk_size);
+                    for (0..self.dims.chunks_z) |cz| {
+                        @memset(band, 0);
+                        for (0..self.dims.chunks_x) |cx| {
+                            const ci: usize = self.dims.chunk_at(@intCast(cx), @intCast(cy), @intCast(cz));
+                            const has_data = blk: {
+                                self.lock_shared(io);
+                                defer self.unlock_shared(io);
 
-            if (maybe_layer_buf) |layer_buf| {
-                defer self.backing_allocator.free(layer_buf);
+                                pool.lock();
+                                defer pool.unlock();
 
-                const slice_bytes = want_layers * (wd.chunk_size * wd.chunk_size);
-                var slice_buf: [wd.chunk_volume]u8 = undefined;
-
-                for (0..self.dims.chunks_y) |cy| {
-                    var ly_start: usize = 0;
-                    while (ly_start < wd.chunk_size) : (ly_start += want_layers) {
-                        @memset(layer_buf, 0);
-                        const page_slice_off: usize = ly_start << (2 * wd.log2_chunk_size);
-
-                        for (0..self.dims.chunks_z) |cz| {
-                            for (0..self.dims.chunks_x) |cx| {
-                                const ci: usize = self.dims.chunk_at(@intCast(cx), @intCast(cy), @intCast(cz));
-                                const has_data = blk: {
-                                    self.lock_shared(io);
-                                    defer self.unlock_shared(io);
-
-                                    pool.lock();
-                                    defer pool.unlock();
-
-                                    if (self.chunk_counts[ci] == 0) break :blk false;
-                                    if (pool.peek_locked(.{
-                                        .cx = @intCast(cx),
-                                        .cy = @intCast(cy),
-                                        .cz = @intCast(cz),
-                                    })) |page| {
-                                        @memcpy(
-                                            slice_buf[0..slice_bytes],
-                                            std.mem.sliceAsBytes(page[page_slice_off..][0..slice_bytes]),
-                                        );
-                                    } else {
-                                        try pool.read_disk_range_locked(
-                                            @as(u64, ci) * @sizeOf(Page) + @as(u64, page_slice_off),
-                                            slice_buf[0..slice_bytes],
-                                        );
-                                    }
-                                    break :blk true;
-                                };
-
-                                if (!has_data) continue;
-                                for (0..want_layers) |ly_off| {
-                                    for (0..wd.chunk_size) |lz| {
-                                        const z = cz * wd.chunk_size + lz;
-                                        const dst_off = ly_off * layer_bytes + z * self.dims.length + cx * wd.chunk_size;
-                                        const src_off = (ly_off << (2 * wd.log2_chunk_size)) | (lz << wd.log2_chunk_size);
-                                        @memcpy(layer_buf[dst_off..][0..wd.chunk_size], slice_buf[src_off..][0..wd.chunk_size]);
-                                    }
+                                if (self.chunk_counts[ci] == 0) break :blk false;
+                                if (pool.peek_locked(.{
+                                    .cx = @intCast(cx),
+                                    .cy = @intCast(cy),
+                                    .cz = @intCast(cz),
+                                })) |page| {
+                                    @memcpy(
+                                        &row_slice,
+                                        std.mem.sliceAsBytes(page[page_slice_off..][0..row_slice.len]),
+                                    );
+                                } else {
+                                    try pool.read_disk_range_locked(
+                                        @as(u64, ci) * @sizeOf(Page) + @as(u64, page_slice_off),
+                                        &row_slice,
+                                    );
                                 }
+                                break :blk true;
+                            };
+
+                            if (!has_data) continue;
+                            for (0..wd.chunk_size) |lz| {
+                                const dst_off = lz * self.dims.length + cx * wd.chunk_size;
+                                const src_off = lz << wd.log2_chunk_size;
+                                @memcpy(band[dst_off..][0..wd.chunk_size], row_slice[src_off..][0..wd.chunk_size]);
                             }
                         }
-
-                        try writer.writeAll(layer_buf);
-                    }
-                }
-            } else {
-                var band_storage: [wd.max_length * wd.chunk_size]u8 = undefined;
-                const band = band_storage[0..self.dims.band_len()];
-                var row_slice: [wd.chunk_size * wd.chunk_size]u8 = undefined;
-
-                for (0..self.dims.chunks_y) |cy| {
-                    for (0..wd.chunk_size) |ly| {
-                        const page_slice_off: usize = ly << (2 * wd.log2_chunk_size);
-                        for (0..self.dims.chunks_z) |cz| {
-                            @memset(band, 0);
-                            for (0..self.dims.chunks_x) |cx| {
-                                const ci: usize = self.dims.chunk_at(@intCast(cx), @intCast(cy), @intCast(cz));
-                                const has_data = blk: {
-                                    self.lock_shared(io);
-                                    defer self.unlock_shared(io);
-
-                                    pool.lock();
-                                    defer pool.unlock();
-
-                                    if (self.chunk_counts[ci] == 0) break :blk false;
-                                    if (pool.peek_locked(.{
-                                        .cx = @intCast(cx),
-                                        .cy = @intCast(cy),
-                                        .cz = @intCast(cz),
-                                    })) |page| {
-                                        @memcpy(
-                                            &row_slice,
-                                            std.mem.sliceAsBytes(page[page_slice_off..][0..row_slice.len]),
-                                        );
-                                    } else {
-                                        try pool.read_disk_range_locked(
-                                            @as(u64, ci) * @sizeOf(Page) + @as(u64, page_slice_off),
-                                            &row_slice,
-                                        );
-                                    }
-                                    break :blk true;
-                                };
-
-                                if (!has_data) continue;
-                                for (0..wd.chunk_size) |lz| {
-                                    const dst_off = lz * self.dims.length + cx * wd.chunk_size;
-                                    const src_off = lz << wd.log2_chunk_size;
-                                    @memcpy(band[dst_off..][0..wd.chunk_size], row_slice[src_off..][0..wd.chunk_size]);
-                                }
-                            }
-                            try writer.writeAll(band);
-                        }
+                        try writer.writeAll(band);
                     }
                 }
             }

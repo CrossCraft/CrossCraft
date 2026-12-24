@@ -318,6 +318,7 @@ pub fn ClientType(comptime ae: type) type {
 
         pub const networking = struct {
             pub const multiplayer = ae.platform != .wasm;
+            pub const thread_uses_pool_allocator = ae.platform == .psp or ae.platform == .nintendo_switch;
 
             var session: ?ae.Network.Session = null;
             var connect_priority: ?ae.Util.PriorityScope = null;

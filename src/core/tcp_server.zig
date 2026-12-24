@@ -38,6 +38,7 @@ pub const Hooks = struct {
 
 const ConnectionState = enum {
     free,
+    accepted,
     pending,
     ready,
     active,
@@ -142,12 +143,14 @@ pub fn request_stop(self: *TcpServer) void {
 
 pub fn tick(self: *TcpServer) void {
     if (!self.active) return;
+    self.start_accepted_logins();
     self.reap_finished_connections();
     self.promote_ready_logins();
 }
 
 pub fn stop(self: *TcpServer, disconnect_reason: ?[]const u8) void {
     if (!self.active) return;
+    log.info("Stopping TCP server...", .{});
     self.active = false;
     self.running.store(false, .release);
 
@@ -174,8 +177,15 @@ pub fn stop(self: *TcpServer, disconnect_reason: ?[]const u8) void {
     }
     self.connections_mutex.unlock(self.io);
 
-    // Unblock accept() on platforms where thread cancellation is not used.
-    (std.Io.net.Stream{ .socket = self.listener.socket }).shutdown(self.io, .both) catch {};
+    // Unblock accept() via shutdown
+    // Otherwise, make a dummy connection
+    (std.Io.net.Stream{ .socket = self.listener.socket }).shutdown(self.io, .both) catch {
+        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", self.config.port)) |loopback| {
+            if (loopback.connect(self.io, .{ .mode = .stream })) |wake| {
+                wake.close(self.io);
+            } else |_| {}
+        } else |_| {}
+    };
     if (self.accept_thread) |handle| {
         Host.join_thread(self.allocator, handle);
         self.accept_thread = null;
@@ -201,6 +211,7 @@ pub fn stop(self: *TcpServer, disconnect_reason: ?[]const u8) void {
     self.listener.deinit(self.io);
     self.allocator.free(self.connection_pool);
     self.connection_pool = &.{};
+    log.info("TCP server stopped", .{});
 }
 
 fn slot_ip(slot: *const ConnectionSlot) []const u8 {
@@ -252,8 +263,8 @@ fn reserve_pending_slot_locked(
             .transport = .init(.open),
             .ip = std.mem.zeroes([Server.Client.ip_str_len:0]u8),
         },
-        .state = .pending,
-        .worker_done = false,
+        .state = .accepted,
+        .worker_done = true,
         .worker = null,
     };
     const ip_len = Math.min(ip.len, Server.Client.ip_str_len);
@@ -302,6 +313,26 @@ fn finish_worker(self: *TcpServer, slot: *ConnectionSlot) void {
     assert(slot.state != .free);
     assert(!slot.worker_done);
     slot.worker_done = true;
+}
+
+fn start_accepted_logins(self: *TcpServer) void {
+    self.connections_mutex.lockUncancelable(self.io);
+    defer self.connections_mutex.unlock(self.io);
+
+    for (self.connection_pool) |*slot| {
+        if (slot.state != .accepted) continue;
+        assert(slot.worker_done);
+        assert(slot.worker == null);
+        slot.state = .pending;
+        slot.worker_done = false;
+        if (Host.spawn_thread(self.allocator, "tcp_login", pending_login_entry, slot)) |handle| {
+            slot.worker = handle;
+        } else |err| {
+            log.err("Failed to spawn pending-login thread: {}", .{err});
+            slot.worker_done = true;
+            self.release_slot_locked(slot);
+        }
+    }
 }
 
 fn reap_finished_connections(self: *TcpServer) void {
@@ -502,29 +533,17 @@ fn accept_loop_entry(ctx: *anyopaque) void {
             .ip6 => "",
         };
 
-        // Hold connections_mutex across spawn so slot.worker is stored before
-        // finish_worker can publish worker_done.
         self.connections_mutex.lockUncancelable(self.io);
         const reservation = self.reserve_pending_slot_locked(conn, ip);
+        self.connections_mutex.unlock(self.io);
+
         switch (reservation) {
-            .accepted => |slot| {
-                log.info("Staging pending login from {s}", .{ip});
-                if (Host.spawn_thread(self.allocator, "tcp_login", pending_login_entry, slot)) |handle| {
-                    slot.worker = handle;
-                } else |err| {
-                    log.err("Failed to spawn pending-login thread: {}", .{err});
-                    slot.worker_done = true;
-                    self.release_slot_locked(slot);
-                }
-                self.connections_mutex.unlock(self.io);
-            },
+            .accepted => log.info("Staging pending login from {s}", .{ip}),
             .pending_full => {
-                self.connections_mutex.unlock(self.io);
                 log.info("Pending-login pool full; rejecting {s}", .{ip});
                 self.reject_connection(conn, "Server is busy, try again");
             },
             .ip_limited => {
-                self.connections_mutex.unlock(self.io);
                 log.info("Connection limit reached for {s}", .{ip});
                 self.reject_connection(conn, "Too many connections from your IP");
             },

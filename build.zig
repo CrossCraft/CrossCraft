@@ -485,6 +485,7 @@ fn add_engine_services(b: *std.Build, root: *std.Build.Module, core: *std.Build.
         .optimize = root.optimize.?,
         .imports = &.{
             .{ .name = "aether", .module = root.import_table.get("aether").? },
+            .{ .name = "capabilities", .module = root.import_table.get("capabilities").? },
             .{ .name = "core", .module = core },
         },
     }));

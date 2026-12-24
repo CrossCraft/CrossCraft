@@ -166,7 +166,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                     .name = "mp_read",
                     .stack_size = MpReadStackSize,
                     .priority = .normal,
-                    .allocator = engine.allocator(.user),
+                    .allocator = if (caps.networking.thread_uses_pool_allocator) engine.allocator(.user) else null,
                 },
                 ClientConn.read_loop,
                 .{ &self.conn, &Session.mp_connected },
@@ -326,6 +326,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
         .multiplayer => {
             Session.mp_connected.store(false, .release);
             if (Session.mp_stream) |*s| {
+                s.shutdown(engine.io, .both) catch {};
                 s.close(engine.io);
                 Session.mp_stream = null;
             }
