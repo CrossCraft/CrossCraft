@@ -966,7 +966,6 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
             .out = poll_bytes,
         } }) catch |err| return switch (err) {
             error.Canceled => .canceled,
-            else => .closed,
         };
         switch (polled.device_io_control.u.Status) {
             @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) return .timeout,
@@ -979,7 +978,6 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
             .data = &bufs,
         } }) catch |err| return switch (err) {
             error.Canceled => .canceled,
-            else => .closed,
         };
         const n = (read.net_read catch return .closed).data_len;
         return if (n == 0) .closed else .{ .bytes = n };
