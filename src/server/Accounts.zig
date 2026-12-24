@@ -1,4 +1,4 @@
-//! Authoritative, case-sensitive credentials and username policy. No eviction.
+//! Authoritative, case-insensitive credentials and username policy. No eviction.
 const std = @import("std");
 const Server = @import("core").Server;
 const Math = @import("math");
@@ -91,7 +91,7 @@ pub fn lookup(name: []const u8) Snapshot {
 fn find(name: []const u8) ?usize {
     assert(count <= records.len);
     for (records[0..count], 0..) |*record, index| {
-        if (std.mem.eql(u8, record.name[0..record.name_len], name)) return index;
+        if (std.ascii.eqlIgnoreCase(record.name[0..record.name_len], name)) return index;
     }
     return null;
 }
@@ -145,7 +145,8 @@ pub fn set_password(name: []const u8, expected_revision: u64, credential: Creden
 
 fn replace(name: []const u8, data: Snapshot) !void {
     if (!Server.Client.valid_username(name)) return error.InvalidUsername;
-    const index = find(name) orelse count;
+    const existing = find(name);
+    const index = existing orelse count;
     if (index == records.len) return error.AccountStoreFull;
     const old_count = count;
     const previous = if (index < count) records[index] else Record{};
@@ -153,9 +154,13 @@ fn replace(name: []const u8, data: Snapshot) !void {
         records[index] = previous;
         count = old_count;
     }
-    records[index] = .{ .name_len = @intCast(name.len), .data = data };
-    @memcpy(records[index].name[0..name.len], name);
-    if (index == count) count += 1;
+    if (existing != null) {
+        records[index].data = data;
+    } else {
+        records[index] = .{ .name_len = @intCast(name.len), .data = data };
+        @memcpy(records[index].name[0..name.len], name);
+        count += 1;
+    }
     try save();
 }
 
@@ -252,4 +257,24 @@ fn save() !void {
     try file.file.writeStreamingAll(save_io, scratch[0 .. payload_len + checksum_len]);
     try file.file.sync(save_io);
     try file.replace(save_io);
+}
+
+test "accounts match usernames case-insensitively across authority and policy" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try init(std.testing.allocator, std.testing.io, tmp.dir, 8);
+    defer deinit();
+
+    try bind_authority("Steve", 10);
+    try std.testing.expectEqual(@as(u32, 10), lookup("steve").authority);
+    try std.testing.expectError(error.AuthorityMismatch, bind_authority("STEVE", 20));
+    try bind_authority("sTeVe", 10);
+
+    try set_policy("steve", .banned, true, "griefing");
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("Steve", records[0].name[0..records[0].name_len]);
+    const policy = lookup("STEVE");
+    try std.testing.expect(policy.banned);
+    try std.testing.expectEqualStrings("griefing", policy.ban_reason());
 }

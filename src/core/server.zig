@@ -138,7 +138,7 @@ pub fn snapshot_players(out: *[MaxPlayers]PlayerInfo) usize {
     return count;
 }
 
-/// Resolve a player snapshot by exact, case-sensitive name.
+/// Resolve a player snapshot by case-insensitive name.
 pub fn snapshot_player_by_name(name: []const u8, out: *PlayerInfo) bool {
     lock_roster_shared();
     defer unlock_roster_shared();
@@ -146,7 +146,7 @@ pub fn snapshot_player_by_name(name: []const u8, out: *PlayerInfo) bool {
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
         if (!client.initialized) continue;
-        if (client.name_len != name.len or !std.mem.eql(u8, client.name[0..client.name_len], name)) continue;
+        if (!std.ascii.eqlIgnoreCase(client.name[0..client.name_len], name)) continue;
         const pose = client.pose.load();
         out.* = .{
             .handle = .{ .id = @intCast(i), .generation = client.generation },
@@ -512,7 +512,7 @@ pub fn admit_login(
         const existing = &(players.items[i] orelse continue);
         // `name_len` is zero only before a local client sends its own login.
         // Remote admissions install the name before releasing this lock.
-        if (existing.name_len == name.len and std.mem.eql(u8, existing.name[0..existing.name_len], name.value[0..name.len])) {
+        if (std.ascii.eqlIgnoreCase(existing.name[0..existing.name_len], name.value[0..name.len])) {
             return .{ .rejected = "A player with that name is already connected!" };
         }
     }
@@ -567,7 +567,7 @@ pub fn find_client_by_name(name: []const u8) ?ClientSnapshot {
 
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
-        if (std.mem.eql(u8, client.name[0..client.name_len], name)) return .{
+        if (std.ascii.eqlIgnoreCase(client.name[0..client.name_len], name)) return .{
             .handle = .{ .id = @intCast(i), .generation = client.generation },
         };
     }

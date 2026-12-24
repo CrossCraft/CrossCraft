@@ -637,7 +637,7 @@ pub fn prepare_login(self: *Client, request: LoginRequest) bool {
         // Handshaking clients reserve their name; awaiting/closing clients do not.
         const phase = player.phase.load(.acquire);
         if (player.id == self.id or phase == .awaiting_login or phase == .closing) continue;
-        if (player.name_len == name.len and std.mem.eql(u8, player.name[0..player.name_len], name.value[0..name.len])) {
+        if (std.ascii.eqlIgnoreCase(player.name[0..player.name_len], name.value[0..name.len])) {
             self.reject_protocol("A player with that name is already connected!");
             return false;
         }
