@@ -933,6 +933,7 @@ pub const ReceivePollResult = union(enum) {
     timeout,
     canceled,
     closed,
+    failed,
 };
 
 pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, poll_ms: i64) ReceivePollResult {
@@ -969,7 +970,7 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
         };
         switch (polled.device_io_control.u.Status) {
             @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) return .timeout,
-            else => return .closed,
+            else => return .failed,
         }
 
         var bufs = [_][]u8{dst};
@@ -979,7 +980,7 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
         } }) catch |err| return switch (err) {
             error.Canceled => .canceled,
         };
-        const n = (read.net_read catch return .closed).data_len;
+        const n = (read.net_read catch return .failed).data_len;
         return if (n == 0) .closed else .{ .bytes = n };
     }
 
@@ -987,7 +988,7 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
     const msg = stream.socket.receiveTimeout(io, dst, timeout) catch |err| switch (err) {
         error.Timeout => return .timeout,
         error.Canceled => return .canceled,
-        else => return .closed,
+        else => return .failed,
     };
     return if (msg.data.len == 0) .closed else .{ .bytes = msg.data.len };
 }
@@ -1049,7 +1050,7 @@ pub fn read_loop(self: *Client) void {
             .bytes => |n| in_len += n,
             .timeout => continue,
             .canceled => return,
-            .closed => {
+            .closed, .failed => {
                 self.mark_closed();
                 return;
             },

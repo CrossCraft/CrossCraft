@@ -140,7 +140,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer);
             self.conn.apply_block_changes = false;
 
-            try self.conn.join(Session.username());
+            try self.conn.join(Session.username(), "");
 
             Server.drain_local_packets();
             self.conn.drain_packets();

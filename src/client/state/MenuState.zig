@@ -10,6 +10,7 @@ const UiState = @import("../ui/UiState.zig");
 const Screen = @import("../ui/Screen.zig");
 const Colors = @import("../graphics/Color.zig");
 const Options = @import("../Options.zig");
+const AuthStore = @import("../auth/AuthStore.zig");
 const ResourcePack = @import("../ResourcePack.zig");
 const SoundManager = @import("../SoundManager.zig");
 const ui_input = @import("../ui/input.zig");
@@ -139,6 +140,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     Options.load(engine.io, engine.dirs.data);
     Options.save(engine.io, engine.dirs.data);
+    AuthStore.load_current(engine.io, engine.dirs.data);
     engine.set_vsync(Options.current.vsync);
 
     const default_pack_dir = if (caps.resources.default_pack_in_data_dir or build_options.embed_pack)
@@ -538,6 +540,8 @@ fn dc_join(self: *@This(), engine: *Engine) !void {
     Session.set_server(self.dc_ip[0..self.dc_ip_len]);
     if (self.dc_name_len > 0) {
         Session.set_username(self.dc_name[0..self.dc_name_len]);
+    } else if (AuthStore.current.has_crosscraft_account()) {
+        Session.set_username(AuthStore.current.username());
     } else {
         Session.set_username("Player");
     }

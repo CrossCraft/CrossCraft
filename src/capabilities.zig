@@ -319,6 +319,15 @@ pub fn ClientType(comptime ae: type) type {
         pub const networking = struct {
             pub const multiplayer = ae.platform != .wasm;
             pub const thread_uses_pool_allocator = ae.platform == .psp or ae.platform == .nintendo_switch;
+            /// Console Io backends lack cancellable connect (std.Io.Select) and timed net_receive.
+            pub const connect_timeout = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
+            pub const timed_receive = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
 
             var session: ?ae.Network.Session = null;
             var connect_priority: ?ae.Util.PriorityScope = null;

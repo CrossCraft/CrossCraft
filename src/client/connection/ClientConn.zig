@@ -60,8 +60,8 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer) v
     };
 }
 
-pub fn join(self: *ClientConn, username: []const u8) !void {
-    try proto.send_player_id_to_server(self.writer, username);
+pub fn join(self: *ClientConn, username: []const u8, key: []const u8) !void {
+    try proto.send_player_id_to_server(self.writer, username, key);
     try self.writer.flush();
 }
 

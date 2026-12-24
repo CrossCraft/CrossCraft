@@ -455,7 +455,7 @@ fn pending_login_entry(ctx: *anyopaque) void {
             .bytes => |n| total_read += n,
             .timeout => continue,
             .canceled => return,
-            .closed => {
+            .closed, .failed => {
                 log.info("Pending login read failed: connection closed", .{});
                 return;
             },
