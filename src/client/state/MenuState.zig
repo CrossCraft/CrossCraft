@@ -11,10 +11,12 @@ const Screen = @import("../ui/Screen.zig");
 const Colors = @import("../graphics/Color.zig");
 const Options = @import("../Options.zig");
 const AuthStore = @import("../auth/AuthStore.zig");
+const CrossCraftAuth = @import("../auth/CrossCraftAuth.zig");
 const ResourcePack = @import("../ResourcePack.zig");
 const SoundManager = @import("../SoundManager.zig");
 const ui_input = @import("../ui/input.zig");
 const MainMenu = @import("../ui/screens/MainMenu.zig");
+const ServerList = @import("../ui/screens/ServerList.zig");
 const DirectConnect = @import("../ui/screens/DirectConnect.zig");
 const TexturePacks = @import("../ui/screens/TexturePacks.zig");
 const SelectWorld = @import("../ui/screens/SelectWorld.zig");
@@ -30,6 +32,7 @@ const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
 
+const assert = std.debug.assert;
 const caps = capabilities.ClientType(ae);
 const Core = ae.Core;
 const Util = ae.Util;
@@ -55,7 +58,53 @@ pub fn transition_here(engine: *Engine) void {
     engine.transition(&next);
 }
 
-pub const ScreenId = enum { main, direct_connect, texture_packs, select_world, create_world, options, controls };
+pub const ScreenId = enum { main, server_list, direct_connect, texture_packs, select_world, create_world, options, controls };
+
+const MpNetState = enum { unowned, owned, releasing };
+
+// Embedded in static StateStorage so the job context stays pinned until deinit joins.
+const ServerListTask = struct {
+    allocator: std.mem.Allocator = undefined,
+    io: std.Io = undefined,
+    executor: ?*ae.Jobs.Executor = null,
+    job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    cancel: CrossCraftAuth.CancelToken = .{},
+    entries: [ServerList.max_servers]ServerList.Entry = undefined,
+    count: u8 = 0,
+
+    fn join(self: *ServerListTask) void {
+        if (self.executor) |executor| {
+            if (!self.job.is_done()) self.cancel.cancel(self.io);
+            executor.deinit();
+            self.executor = null;
+        }
+    }
+
+    fn run_fetch(context: *anyopaque) !void {
+        const self: *ServerListTask = @ptrCast(@alignCast(context));
+        const body_buf = self.allocator.alloc(u8, CrossCraftAuth.list_response_max_bytes) catch |err| {
+            log.warn("server list buffer alloc failed: {}", .{err});
+            return err;
+        };
+        defer self.allocator.free(body_buf);
+
+        const n = CrossCraftAuth.fetch_server_list(
+            self.io,
+            CrossCraftAuth.default_endpoint,
+            body_buf,
+            &self.entries,
+            &self.cancel,
+        ) catch |err| {
+            switch (err) {
+                error.Canceled => {},
+                else => log.warn("server list fetch failed: {}", .{err}),
+            }
+            return err;
+        };
+        assert(n <= self.entries.len);
+        self.count = @intCast(n);
+    }
+};
 
 batcher: SpriteBatcher,
 font_batcher: FontBatcher,
@@ -65,6 +114,7 @@ time: f32,
 active_screen: ScreenId,
 
 main_ui_state: UiState,
+sl_ui_state: UiState,
 dc_ui_state: UiState,
 options_ui_state: UiState,
 controls_ui_state: UiState,
@@ -72,6 +122,11 @@ tp_ui_state: UiState,
 sw_ui_state: UiState,
 cw_ui_state: UiState,
 ui_repeat: ui_input.Repeat,
+
+sl_entry_count: u8,
+sl_status: ServerList.Status,
+sl_task: ServerListTask,
+mp_net: MpNetState,
 
 dc_ip: [DirectConnect.IpMax]u8,
 dc_ip_len: u8,
@@ -162,12 +217,17 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.time = 0;
     self.ui_repeat = .{};
     self.main_ui_state = .{};
+    self.sl_ui_state = .{};
     self.dc_ui_state = .{};
     self.options_ui_state = .{};
     self.controls_ui_state = .{};
     self.tp_ui_state = .{};
     self.sw_ui_state = .{};
     self.cw_ui_state = .{};
+    self.sl_entry_count = 0;
+    self.sl_status = .loading;
+    self.sl_task = .{};
+    self.mp_net = .unowned;
     self.dc_ip_len = 0;
     self.dc_name_len = 0;
     self.options_rd_view = @floatFromInt(Options.capped_render_distance());
@@ -387,11 +447,17 @@ fn file_exists(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
 fn deinit(ctx: *anyopaque, engine: *Engine) void {
     var self = Util.ctx_to_self(@This(), ctx);
     if (!self.inited) return;
+    self.sl_task.join();
+    if (self.mp_net != .unowned) {
+        caps.networking.release();
+        self.mp_net = .unowned;
+    }
     ControlsScreen.cancel_capture(&engine.input, controls_ctx(self));
     self.splash_mesh.deinit(self.render_alloc);
     if (self.prepared_ui) |*prepared| prepared.deinit();
     self.prepared_ui = null;
     self.main_ui_state.deinit();
+    self.sl_ui_state.deinit();
     self.dc_ui_state.deinit();
     self.options_ui_state.deinit();
     self.controls_ui_state.deinit();
@@ -410,10 +476,38 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     var self = Util.ctx_to_self(@This(), ctx);
     self.time += dt;
     SoundManager.update(dt, 0, 0, 0, 0, 0);
+    if (self.sl_task.executor != null and self.sl_task.job.is_done()) {
+        self.sl_task.join();
+        if (self.mp_net == .releasing) {
+            self.sl_entry_count = 0;
+            caps.networking.release();
+            self.mp_net = .unowned;
+        } else if (self.sl_task.job.result()) {
+            assert(self.sl_task.count <= self.sl_task.entries.len);
+            self.sl_entry_count = self.sl_task.count;
+            self.sl_status = .ready;
+        } else |err| switch (err) {
+            error.Canceled => if (self.sl_task.cancel.is_canceled()) {
+                self.start_server_list_fetch(engine);
+            } else {
+                self.sl_entry_count = 0;
+                self.sl_status = .failed;
+            },
+            error.RateLimited => {
+                self.sl_entry_count = 0;
+                self.sl_status = .rate_limited;
+            },
+            else => {
+                self.sl_entry_count = 0;
+                self.sl_status = .failed;
+            },
+        }
+    }
     const in = ui_input.build_frame(&engine.input, dt, &self.ui_repeat);
 
     switch (self.active_screen) {
         .main => try update_main(self, engine, &in),
+        .server_list => try update_server_list(self, engine, &in),
         .direct_connect => try update_direct_connect(self, engine, &in),
         .texture_packs => try update_texture_packs(self, engine, &in),
         .select_world => try update_select_world(self, engine, &in),
@@ -446,6 +540,12 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
             _ = MainMenu.run(&ui, main_menu_options());
             ui.end();
         },
+        .server_list => {
+            assert(self.sl_task.executor == null or self.sl_entry_count == 0);
+            var ui = self.begin_ui(&list, &self.sl_ui_state, &none, 0);
+            _ = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status);
+            ui.end();
+        },
         .direct_connect => {
             var ui = self.begin_ui(&list, &self.dc_ui_state, &none, 0);
             var dc: DirectConnect.Ctx = .{
@@ -453,6 +553,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .ip_len = &self.dc_ip_len,
                 .name = &self.dc_name,
                 .name_len = &self.dc_name_len,
+                .name_placeholder = if (AuthStore.current.has_crosscraft_account()) AuthStore.current.username() else "Player",
             };
             _ = DirectConnect.run(&ui, &dc);
             ui.end();
@@ -512,10 +613,89 @@ fn update_main(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !vo
     switch (action) {
         .none => {},
         .singleplayer => enter_select_world(self, engine),
-        .multiplayer => enter_direct_connect(self),
+        .multiplayer => if (comptime caps.networking.multiplayer) {
+            if (!caps.networking.prepare()) return;
+            self.mp_net = .owned;
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+            if (self.sl_task.executor == null) self.start_server_list_fetch(engine);
+        },
         .texture_packs => enter_texture_packs(self, engine),
         .options => enter_options(self),
     }
+}
+
+fn update_server_list(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
+    assert(self.sl_task.executor == null or self.sl_entry_count == 0);
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.sl_ui_state, in, 0);
+    const result = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status);
+    ui.end();
+    switch (result) {
+        .none => {},
+        .direct_connect => enter_direct_connect(self),
+        .refresh => self.start_server_list_fetch(engine),
+        .back => {
+            // Defer network teardown until any in-flight HTTP socket closes cleanly.
+            if (self.sl_task.executor == null) {
+                if (self.mp_net != .unowned) caps.networking.release();
+                self.mp_net = .unowned;
+            } else {
+                self.sl_task.cancel.cancel(engine.io);
+                self.mp_net = .releasing;
+            }
+            enter_main(self);
+        },
+        .select => |row| {
+            if (row >= self.sl_entry_count) return;
+            assert(self.mp_net == .owned);
+            const entry = &self.sl_task.entries[row];
+            Session.set_server(entry.address());
+            if (AuthStore.current.has_crosscraft_account()) {
+                Session.set_username(AuthStore.current.username());
+            } else if (self.dc_name_len > 0) {
+                Session.set_username(self.dc_name[0..self.dc_name_len]);
+            } else {
+                Session.set_username("Player");
+            }
+            self.mp_net = .unowned;
+            Session.mode = .multiplayer;
+            LoadState.transition_here(engine);
+        },
+    }
+}
+
+fn start_server_list_fetch(self: *@This(), engine: *Engine) void {
+    if (comptime !caps.networking.multiplayer) return;
+    assert(self.mp_net == .owned);
+    if (self.sl_task.executor != null) return;
+    self.sl_entry_count = 0;
+    self.sl_status = .loading;
+
+    const alloc = engine.allocator(.user);
+    self.sl_task.allocator = alloc;
+    self.sl_task.io = engine.io;
+    self.sl_task.count = 0;
+    self.sl_task.cancel = .{};
+    self.sl_task.job = .{ .context = &self.sl_task, .run = ServerListTask.run_fetch };
+    self.sl_task.executor = ae.Jobs.Executor.init(alloc, engine.io, .{
+        .capacity = 1,
+        .thread = .{
+            .name = "mp_list",
+            .stack_size = 64 * 1024,
+            .priority = .normal,
+        },
+    }) catch |err| {
+        log.warn("server list executor init failed: {}", .{err});
+        self.sl_status = .failed;
+        return;
+    };
+    self.sl_task.executor.?.submit(&self.sl_task.job) catch |err| {
+        log.warn("server list submit failed: {}", .{err});
+        self.sl_task.join();
+        self.sl_status = .failed;
+        return;
+    };
 }
 
 fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
@@ -526,29 +706,31 @@ fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.Ui
         .ip_len = &self.dc_ip_len,
         .name = &self.dc_name,
         .name_len = &self.dc_name_len,
+        .name_placeholder = if (AuthStore.current.has_crosscraft_account()) AuthStore.current.username() else "Player",
     };
     const action = DirectConnect.run(&ui, &dc);
     ui.end();
     switch (action) {
         .none => {},
-        .join => try dc_join(self, engine),
-        .back => enter_main(self),
+        .join => {
+            assert(self.mp_net == .owned);
+            Session.set_server(self.dc_ip[0..self.dc_ip_len]);
+            if (self.dc_name_len > 0) {
+                Session.set_username(self.dc_name[0..self.dc_name_len]);
+            } else if (AuthStore.current.has_crosscraft_account()) {
+                Session.set_username(AuthStore.current.username());
+            } else {
+                Session.set_username("Player");
+            }
+            self.mp_net = .unowned;
+            Session.mode = .multiplayer;
+            LoadState.transition_here(engine);
+        },
+        .back => {
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+        },
     }
-}
-
-fn dc_join(self: *@This(), engine: *Engine) !void {
-    Session.set_server(self.dc_ip[0..self.dc_ip_len]);
-    if (self.dc_name_len > 0) {
-        Session.set_username(self.dc_name[0..self.dc_name_len]);
-    } else if (AuthStore.current.has_crosscraft_account()) {
-        Session.set_username(AuthStore.current.username());
-    } else {
-        Session.set_username("Player");
-    }
-    const net_ready = caps.networking.prepare();
-    if (!net_ready) return;
-    Session.mode = .multiplayer;
-    LoadState.transition_here(engine);
 }
 
 fn update_texture_packs(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {

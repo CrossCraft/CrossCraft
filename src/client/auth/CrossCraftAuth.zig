@@ -19,6 +19,8 @@ pub const Endpoint = struct {
 
 pub var default_endpoint: Endpoint = .{};
 
+pub const CancelToken = HttpClient.CancelToken;
+
 pub const auth_response_max_bytes: usize = 4 * 1024;
 pub const list_response_max_bytes: usize = 64 * 1024;
 pub const max_server_addr_len: usize = 64;
@@ -305,13 +307,22 @@ pub fn link_poll(io: std.Io, endpoint: Endpoint, pk: Ed25519.PublicKey) !LinkPol
     }
 }
 
-pub fn fetch_server_list(io: std.Io, endpoint: Endpoint, body_buf: []u8, out: []ServerEntry) !usize {
+pub fn fetch_server_list(
+    io: std.Io,
+    endpoint: Endpoint,
+    body_buf: []u8,
+    out: []ServerEntry,
+    cancel: ?*CancelToken,
+) !usize {
     assert(body_buf.len > 0);
     const bounded = body_buf[0..Math.min(body_buf.len, list_response_max_bytes)];
     const response = try HttpClient.get(io, .{
         .host = endpoint.host,
         .port = endpoint.port,
         .path = "/api/v1/list",
+        .connect_timeout_ms = 3_000,
+        .read_timeout_ms = 5_000,
+        .cancel = cancel,
     }, bounded);
     if (response.status == 429) return error.RateLimited;
     if (response.status != 200) return error.UnexpectedHttpStatus;

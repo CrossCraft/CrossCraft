@@ -13,6 +13,25 @@ pub const max_header_bytes: usize = 4096;
 const max_request_bytes: usize = 1024;
 const max_lookup_candidates: usize = 8;
 const poll_slice_ms: i64 = 250;
+const connect_cancel_poll_ms: i64 = 50;
+
+pub const CancelToken = struct {
+    canceled: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    stream: ?std.Io.net.Stream = null,
+
+    pub fn is_canceled(self: *const CancelToken) bool {
+        return self.canceled.load(.acquire);
+    }
+
+    pub fn cancel(self: *CancelToken, io: std.Io) void {
+        self.canceled.store(true, .release);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.stream) |s| s.shutdown(io, .both) catch {};
+    }
+};
 
 pub const Request = struct {
     host: []const u8,
@@ -20,6 +39,7 @@ pub const Request = struct {
     path: []const u8,
     connect_timeout_ms: u32 = 5_000,
     read_timeout_ms: u32 = 10_000,
+    cancel: ?*CancelToken = null,
 };
 
 pub const Response = struct {
@@ -101,28 +121,49 @@ pub fn resolve_host(io: std.Io, host: []const u8, port: u16, out: []std.Io.net.I
     return count;
 }
 
+fn wait_connect_deadline(io: std.Io, deadline_ms: i64, cancel: ?*const CancelToken) std.Io.Cancelable!void {
+    while (true) {
+        if (cancel) |c| if (c.is_canceled()) return;
+        const remaining_ms = deadline_ms -
+            @as(i64, @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds()));
+        if (remaining_ms <= 0) return;
+        const step_ms = if (cancel != null) Math.min(remaining_ms, connect_cancel_poll_ms) else remaining_ms;
+        try std.Io.sleep(io, .fromMilliseconds(step_ms), .boot);
+    }
+}
+
 const BufferedStream = struct {
     io: std.Io,
     stream: std.Io.net.Stream,
     deadline_ms: i64,
+    cancel: ?*const CancelToken = null,
     buf: [max_header_bytes]u8 = undefined,
     pos: usize = 0,
     end: usize = 0,
 
     fn read_chunk(self: *BufferedStream, dst: []u8) !usize {
         assert(dst.len > 0);
+        if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
         var remaining_ms = self.deadline_ms - @as(i64, @intCast(std.Io.Clock.Timestamp.now(self.io, .boot).raw.toMilliseconds()));
         if (remaining_ms <= 0) return error.Timeout;
 
         if (comptime caps.networking.timed_receive) {
             while (true) {
+                if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
                 const poll_ms = Math.min(remaining_ms, poll_slice_ms);
                 switch (core.Server.Client.receive_poll(self.io, &self.stream, dst, poll_ms)) {
                     .bytes => |n| return n,
-                    .closed => return 0,
-                    .failed => return error.ReadFailed,
+                    .closed => {
+                        if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
+                        return 0;
+                    },
+                    .failed => {
+                        if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
+                        return error.ReadFailed;
+                    },
                     .canceled => return error.Canceled,
                     .timeout => {
+                        if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
                         remaining_ms = self.deadline_ms - @as(i64, @intCast(std.Io.Clock.Timestamp.now(self.io, .boot).raw.toMilliseconds()));
                         if (remaining_ms <= 0) return error.Timeout;
                     },
@@ -132,7 +173,14 @@ const BufferedStream = struct {
 
         var bufs = [_][]u8{dst};
         // Avoid Stream.read(), which fails to compile under Zitrus's 3DS stdlib fork.
-        return (try self.stream.readWithControl(self.io, &bufs, &.{})).data_len;
+        const res = self.stream.readWithControl(self.io, &bufs, &.{}) catch |err| {
+            if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
+            return err;
+        };
+        if (res.data_len == 0) {
+            if (self.cancel) |c| if (c.is_canceled()) return error.Canceled;
+        }
+        return res.data_len;
     }
 
     /// Returned slice aliases `self.buf` until the next `read_line` call.
@@ -200,6 +248,8 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
     else
         req.host;
 
+    if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
+
     var candidates: [max_lookup_candidates]std.Io.net.IpAddress = undefined;
     const candidate_count = try resolve_host(io, req.host, req.port, &candidates);
 
@@ -208,6 +258,7 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
     var stream_opt: ?std.Io.net.Stream = null;
     var last_connect_err: ?anyerror = null;
     for (candidates[0..candidate_count]) |addr| {
+        if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
         const res = blk: {
             if (comptime caps.networking.connect_timeout) {
                 const remaining_ms = connect_deadline_ms -
@@ -232,11 +283,14 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
 
                 if (sel.concurrent(.connect, std.Io.net.IpAddress.connect, .{ &addr, io, .{ .mode = .stream } })) {
                     started = true;
-                    if (sel.concurrent(.timer, std.Io.sleep, .{ io, .fromMilliseconds(remaining_ms), .boot })) {
+                    if (sel.concurrent(.timer, wait_connect_deadline, .{ io, connect_deadline_ms, req.cancel })) {
                         const first = sel.await() catch |err| break :blk err;
                         break :blk switch (first) {
                             .connect => |conn_res| conn_res,
-                            .timer => |timer_res| if (timer_res) error.Timeout else |err| err,
+                            .timer => |timer_res| if (timer_res) blk_timer: {
+                                if (req.cancel) |c| if (c.is_canceled()) break :blk_timer error.Canceled;
+                                break :blk_timer error.Timeout;
+                            } else |err| err,
                         };
                     } else |_| {
                         // Timer task unavailable; wait for the connect task directly.
@@ -256,13 +310,29 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
         } else |err| {
             last_connect_err = err;
             switch (err) {
-                error.Timeout => break,
+                error.Timeout, error.Canceled => break,
                 else => {},
             }
         }
     }
     const stream = stream_opt orelse return last_connect_err orelse error.ConnectionRefused;
     defer stream.close(io);
+
+    if (req.cancel) |c| {
+        c.mutex.lockUncancelable(io);
+        const canceled = c.canceled.load(.acquire);
+        if (!canceled) {
+            assert(c.stream == null);
+            c.stream = stream;
+        }
+        c.mutex.unlock(io);
+        if (canceled) return error.Canceled;
+    }
+    defer if (req.cancel) |c| {
+        c.mutex.lockUncancelable(io);
+        c.stream = null;
+        c.mutex.unlock(io);
+    };
 
     var req_buf: [max_request_bytes]u8 = undefined;
     var req_writer = std.Io.Writer.fixed(&req_buf);
@@ -283,14 +353,21 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
     // Pass an empty writer buffer: req_buf is already contiguous, avoiding an
     // extra stack copy and Zitrus's net_write op.header omission on 3DS.
     var stream_writer = std.Io.net.Stream.Writer.init(stream, io, &.{});
-    stream_writer.interface.writeAll(req_writer.buffered()) catch return stream_writer.err orelse error.WriteFailed;
-    stream_writer.interface.flush() catch return stream_writer.err orelse error.WriteFailed;
+    stream_writer.interface.writeAll(req_writer.buffered()) catch {
+        if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
+        return stream_writer.err orelse error.WriteFailed;
+    };
+    stream_writer.interface.flush() catch {
+        if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
+        return stream_writer.err orelse error.WriteFailed;
+    };
 
     const now_ms: i64 = @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds());
     var br: BufferedStream = .{
         .io = io,
         .stream = stream,
         .deadline_ms = now_ms + @as(i64, req.read_timeout_ms),
+        .cancel = req.cancel,
     };
 
     var header_bytes: usize = 0;

@@ -17,6 +17,7 @@ pub const Ctx = struct {
     ip_len: *u8,
     name: *[NameMax]u8,
     name_len: *u8,
+    name_placeholder: []const u8 = "Player",
 };
 
 pub const Action = enum { none, join, back };
@@ -35,7 +36,7 @@ pub fn run(ui: *Ui, ctx: *Ctx) Action {
     _ = ui.text_field(wid(.ip), &ip_buf, .{ .placeholder = "ip:port", .session_id = "direct_connect.ip" });
     ui.label("Name");
     var name_buf: Ui.TextBuf = .{ .bytes = ctx.name, .len = ctx.name_len, .max = NameMax };
-    _ = ui.text_field(wid(.name), &name_buf, .{ .placeholder = "Player", .session_id = "direct_connect.name" });
+    _ = ui.text_field(wid(.name), &name_buf, .{ .placeholder = ctx.name_placeholder, .session_id = "direct_connect.name" });
     if (ui.button(wid(.join), "Join Server", .{})) action = .join;
     if (ui.button(wid(.back), "Back", .{}) and action == .none) action = .back;
     col.end();
