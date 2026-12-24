@@ -7,6 +7,7 @@ const Worker = core.CompressWorker;
 pub fn install() void {
     Worker.scheduler = .{ .init = create, .deinit = destroy, .start = start, .submit = submit, .cancel = cancel };
     core.Host.replace_file = replace_file;
+    core.Host.thread_spawner = .{ .spawn = spawn_host_thread, .join = join_host_thread };
 }
 
 const slot_count = core.Server.MaxPlayers + 2;
@@ -97,4 +98,38 @@ fn cancel(context: *anyopaque, request: *Worker.Job) bool {
 fn replace_file(io: std.Io, dir: std.Io.Dir, path: []const u8, body: core.Host.WriteBody) !core.Host.ReplaceResult {
     const result = try ae.Storage.write_replace(io, dir, path, body, .{});
     return .{ .bytes = result.bytes, .previous_retained = result.previous_retained };
+}
+
+const SpawnedThread = struct {
+    thread: ae.Util.Thread,
+};
+
+fn run_host_thread(entry: *const fn (*anyopaque) void, context: *anyopaque) void {
+    entry(context);
+}
+
+fn spawn_host_thread(
+    allocator: std.mem.Allocator,
+    name: [:0]const u8,
+    entry: *const fn (*anyopaque) void,
+    context: *anyopaque,
+) !core.Host.ThreadHandle {
+    const slot = try allocator.create(SpawnedThread);
+    errdefer allocator.destroy(slot);
+
+    const default_stack = (ae.Util.ThreadConfig{}).stack_size;
+    const stack_size: usize = if (default_stack > 64 * 1024) default_stack else 64 * 1024;
+    slot.thread = try ae.Util.Thread.spawn(.{
+        .name = name,
+        .stack_size = stack_size,
+        .priority = .normal,
+        .allocator = allocator,
+    }, run_host_thread, .{ entry, context });
+    return slot;
+}
+
+fn join_host_thread(allocator: std.mem.Allocator, handle: core.Host.ThreadHandle) void {
+    const slot: *SpawnedThread = @ptrCast(@alignCast(handle));
+    slot.thread.join();
+    allocator.destroy(slot);
 }

@@ -67,6 +67,7 @@ const PauseScreen = enum { main, options, controls, dump_world };
 
 fake_conn: FakeConn,
 conn: ClientConn,
+lan: core.TcpServer,
 // Owns the multiplayer TCP read side and clears mp_connected on exit.
 mp_read_thread: ?Util.Thread,
 compressor_started: bool,
@@ -115,6 +116,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
     const gameplay_set = try bindings.init(&engine.input);
@@ -172,7 +174,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         },
     }
 
-    game_config.apply_runtime_budgets(engine);
+    game_config.apply_runtime_budgets(engine, false);
 
     const player_writer: *std.Io.Writer = switch (Session.mode) {
         .singleplayer => &self.fake_conn.client_writer,
@@ -312,7 +314,15 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
 
     // Join the reader before freeing its world and UI recipients.
     switch (Session.mode) {
-        .singleplayer => self.fake_conn.connected = false,
+        .singleplayer => {
+            if (comptime caps.networking.multiplayer) {
+                if (self.lan.active) {
+                    self.lan.stop("Host closed the world");
+                    caps.networking.release();
+                }
+            }
+            self.fake_conn.connected = false;
+        },
         .multiplayer => {
             Session.mp_connected.store(false, .release);
             if (Session.mp_stream) |*s| {
@@ -365,6 +375,9 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
         Server.tick();
+        if (comptime caps.networking.multiplayer) {
+            self.lan.tick();
+        }
         try self.ensure_sp_compressor_started(engine);
     }
     ResourcePack.tick_animations();
@@ -432,13 +445,14 @@ fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
 fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !bool {
     var list: UiDrawList = .{};
     var ui = begin_game_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
-    const action = PauseMenu.run(&ui, Session.mode == .singleplayer);
+    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
     ui.end();
 
     switch (action) {
         .none => {},
         .back => close_pause(self, engine),
         .options => enter_pause_options(self),
+        .toggle_lan => toggle_lan(self, engine),
         .save => save_pause_world(),
         .dump_world => enter_pause_dump_world(self),
         .quit => {
@@ -587,6 +601,61 @@ fn try_dump_world(self: *@This()) bool {
     return true;
 }
 
+fn toggle_lan(self: *@This(), engine: *Engine) void {
+    if (comptime !caps.networking.multiplayer) return;
+    assert(Session.mode == .singleplayer);
+
+    if (self.lan.active) {
+        self.lan.stop("LAN world closed");
+        caps.networking.release();
+        game_config.apply_runtime_budgets(engine, false);
+        self.chat.receive("&eLAN server closed");
+        close_pause(self, engine);
+        return;
+    }
+
+    self.ensure_sp_compressor_started(engine) catch |err| {
+        log.err("Failed to start compressor for LAN: {}", .{err});
+        self.chat.receive("&cFailed to open to LAN");
+        return;
+    };
+    if (!caps.networking.prepare()) {
+        self.chat.receive("&cFailed to initialize network");
+        return;
+    }
+
+    game_config.apply_runtime_budgets(engine, true);
+    const meta = World.provider.meta_const();
+    const world_name = if (meta.name_len > 0) meta.name[0..meta.name_len] else "CrossCraft LAN";
+    Server.server_name = proto.padded_string(world_name);
+    Server.server_motd = proto.padded_string("LAN World");
+
+    const profile = game_config.current();
+    const max_remote: usize = profile.lan_max_remote_players;
+    const max_pending: usize = profile.lan_max_pending_logins;
+    self.lan.start(engine.allocator(.user), engine.io, .{
+        .port = Session.DefaultPort,
+        .max_active = max_remote,
+        .max_pending = max_pending,
+        .max_connections_per_ip = max_remote + max_pending,
+        .login_timeout_ms = 10_000,
+        .out_queue_bytes = profile.lan_out_queue_bytes,
+    }, .{
+        .configure_stream = caps.networking.configure_stream,
+    }) catch |err| {
+        log.err("Failed to open LAN on port {d}: {}", .{ Session.DefaultPort, err });
+        game_config.apply_runtime_budgets(engine, false);
+        caps.networking.release();
+        self.chat.receive("&cFailed to open to LAN");
+        return;
+    };
+
+    var msg_buf: [64]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on port {d}", .{Session.DefaultPort}) catch "&eLocal game hosted on LAN";
+    self.chat.receive(msg);
+    close_pause(self, engine);
+}
+
 fn save_pause_world() void {
     World.save();
     if (comptime caps.saves.download) {
@@ -700,7 +769,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             if (self.social_mode) {
                 self.social_mode = false;
                 self.chat.close_overlay(&engine.input, &self.player);
-            } else if (Session.mode == .multiplayer and !self.inventory_open) {
+            } else if ((Session.mode == .multiplayer or self.lan.active) and !self.inventory_open) {
                 self.social_mode = true;
                 self.chat.open_overlay_social(&engine.input, &self.player);
             }
@@ -917,7 +986,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         try inv_list.prepare_into(&self.inventory_prepared, &self.font_batcher, &self.iso_blocks);
     }
 
-    const show_playerlist = Session.mode == .multiplayer and !self.inventory_open and
+    const show_playerlist = (Session.mode == .multiplayer or self.lan.active) and !self.inventory_open and
         (self.social_mode or (self.player.playerlist_held and !self.chat.open));
     if (show_playerlist) {
         self.player_list.draw_into(&hud_list, Session.username());
@@ -967,7 +1036,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         .main => {
             var list: UiDrawList = .{};
             var ui = begin_game_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
-            _ = PauseMenu.run(&ui, Session.mode == .singleplayer);
+            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
             ui.end();
             try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },

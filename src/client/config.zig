@@ -61,15 +61,31 @@ pub fn gameplay_user_budget() u32 {
 }
 
 /// The world lives in the user pool, so any pool/metadata growth takes its extra bytes from render.
-pub fn apply_runtime_budgets(engine: *Engine) void {
+pub fn apply_runtime_budgets(engine: *Engine, lan_open: bool) void {
     const profile = current();
-    const user = Math.max(profile.rt_user, gameplay_user_budget());
+    const lan_slots: u32 = @as(u32, profile.lan_max_remote_players) + profile.lan_max_pending_logins;
+    const lan_extra: u32 = if (lan_open)
+        @as(u32, profile.lan_max_remote_players) * profile.lan_out_queue_bytes + lan_slots * (16 * Kb)
+    else
+        0;
+    const want_user = Math.max(profile.rt_user, gameplay_user_budget()) + lan_extra;
     const total: u32 = @intCast(main_memory_bytes());
-    assert(user + profile.rt_audio < total);
+    assert(want_user + profile.rt_audio < total);
+
     set_budget_clamped(engine, .audio, profile.rt_audio);
-    set_budget_clamped(engine, .user, user);
-    const reserved: u32 = @intCast(engine.pool_budget(.audio) + engine.pool_budget(.user));
-    set_budget_clamped(engine, .render, Math.min(profile.rt_render, total -| reserved));
+    const audio_budget: u32 = @intCast(engine.pool_budget(.audio));
+
+    if (want_user > engine.pool_budget(.user)) {
+        // Shrink render before growing user mid-game so combined budgets never exceed capacity.
+        const want_render = Math.min(profile.rt_render, total -| (audio_budget + want_user));
+        set_budget_clamped(engine, .render, want_render);
+        const render_budget: u32 = @intCast(engine.pool_budget(.render));
+        set_budget_clamped(engine, .user, Math.min(want_user, total -| (audio_budget + render_budget)));
+    } else {
+        set_budget_clamped(engine, .user, want_user);
+        const user_budget: u32 = @intCast(engine.pool_budget(.user));
+        set_budget_clamped(engine, .render, Math.min(profile.rt_render, total -| (audio_budget + user_budget)));
+    }
 }
 
 /// Restore the startup pool layout.
