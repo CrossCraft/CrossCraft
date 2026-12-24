@@ -136,6 +136,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             ) orelse return error.ServerFull;
 
             self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer);
+            self.conn.apply_block_changes = false;
+
             try self.conn.join(Session.username());
 
             Server.drain_local_packets();

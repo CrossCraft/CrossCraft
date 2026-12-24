@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 pub const out_queue_bytes = 256 * 1024;
 
 pub const Error = error{QueueFull};
+pub const TryAppendResult = enum { ok, full, kicked };
 
 pub const OutboundQueue = struct {
     mutex: std.Io.Mutex = .init,
@@ -30,6 +31,23 @@ pub const OutboundQueue = struct {
         try q.ensure_capacity(bytes.len);
         @memcpy(q.buf[q.len..][0..bytes.len], bytes);
         q.len += bytes.len;
+    }
+
+    /// Enqueue without kicking on temporary backpressure so chunked world transfers can pause while the connection thread drains.
+    pub fn try_append(q: *OutboundQueue, io: std.Io, bytes: []const u8) TryAppendResult {
+        assert(bytes.len <= q.buf.len);
+        q.mutex.lockUncancelable(io);
+        defer q.mutex.unlock(io);
+
+        assert(q.len <= q.buf.len);
+        assert(q.catchup_len <= q.buf.len - q.len);
+        assert(q.catchup_len % 8 == 0);
+        if (q.kicked) return .kicked;
+        if (q.len + q.catchup_len + bytes.len > q.buf.len) return .full;
+
+        @memcpy(q.buf[q.len..][0..bytes.len], bytes);
+        q.len += bytes.len;
+        return .ok;
     }
 
     /// Append one already-serialized SetBlockToClient packet to the temporary

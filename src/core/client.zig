@@ -18,7 +18,8 @@ const Client = @This();
 /// Rounded above the 1028-byte LevelDataChunk packet.
 const packet_buf_bytes = 1100;
 pub const ip_str_len = 15;
-const drain_buf_bytes = 64 * 1024;
+const drain_buf_bytes = 4 * 1024;
+const world_send_stall_timeout_ms: i64 = 5_000;
 // Larger than any accepted client packet; invalid IDs disconnect immediately.
 const in_buf_bytes = 4096;
 
@@ -127,9 +128,9 @@ connected: *bool = undefined,
 /// console threads. Local singleplayer continues to use `connected` directly.
 transport: ?*std.atomic.Value(TransportState) = null,
 
-// Only the connection thread writes to remote sockets; local clients write directly.
 out: ?*OutboundQueue = null,
 stream: ?*std.Io.net.Stream = null,
+local_write_mutex: std.Io.Mutex = .init,
 
 name: [16:0]u8 = @splat(' '),
 name_len: u8 = 0,
@@ -153,11 +154,12 @@ buffer: [1024]u8 = undefined,
 // Queue gzip chunks without blocking the shared compressor on a slow socket.
 const ChunkSender = struct {
     interface: std.Io.Writer,
+    client: *Client,
     out: *OutboundQueue,
     raw_written: u32,
     total_raw: u32,
 
-    fn init(out: *OutboundQueue, chunk_buffer: *[1024]u8, total_raw: u32) ChunkSender {
+    fn init(client: *Client, out: *OutboundQueue, chunk_buffer: *[1024]u8, total_raw: u32) ChunkSender {
         return .{
             .interface = .{
                 .vtable = &.{
@@ -165,6 +167,7 @@ const ChunkSender = struct {
                 },
                 .buffer = chunk_buffer,
             },
+            .client = client,
             .out = out,
             .raw_written = 0,
             .total_raw = total_raw,
@@ -204,7 +207,7 @@ const ChunkSender = struct {
         var packet_writer = std.Io.Writer.fixed(&packet_buf);
         proto.send_level_chunk_to_client(&packet_writer, @intCast(filled), &chunk, cs.percent()) catch
             return error.WriteFailed;
-        cs.out.append(Server.io, packet_writer.buffered()) catch
+        cs.client.append_world_packet(cs.out, packet_writer.buffered()) catch
             return error.WriteFailed;
 
         return w.consume(filled);
@@ -273,7 +276,7 @@ pub fn start_authentication(self: *Client, registration: bool, grace_seconds: u3
     var message: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&message, "&eAuthenticate within {d}s; passwords: 8-26 characters", .{grace_seconds}) catch unreachable;
     self.send_message(self.id, text) catch {};
-    self.drain_outbound();
+    _ = self.drain_outbound();
     self.auth_deadline_ms = now_ms() + @as(i64, grace_seconds) * 1000;
 }
 
@@ -355,8 +358,36 @@ fn send_packet(self: *Client, comptime send_fn: anytype, args: anytype) !void {
             return error.QueueFull;
         };
     } else {
+        if (self.local) self.local_write_mutex.lockUncancelable(Server.io);
+        defer if (self.local) self.local_write_mutex.unlock(Server.io);
+
         try @call(.auto, send_fn, .{self.writer} ++ args);
         try self.writer.flush();
+    }
+}
+
+fn append_world_packet(self: *Client, out: *OutboundQueue, bytes: []const u8) !void {
+    assert(!self.local);
+    assert(bytes.len > 0);
+    var stall_start_ms: ?i64 = null;
+    while (true) {
+        if (!self.is_connected()) return error.WriteFailed;
+        switch (out.try_append(Server.io, bytes)) {
+            .ok => return,
+            .kicked => return error.WriteFailed,
+            .full => {
+                const now = now_ms();
+                const start = stall_start_ms orelse blk: {
+                    stall_start_ms = now;
+                    break :blk now;
+                };
+                if (now - start >= world_send_stall_timeout_ms) {
+                    self.kick_slow();
+                    return error.WriteFailed;
+                }
+                Server.io.sleep(.fromMilliseconds(2), .real) catch return error.WriteFailed;
+            },
+        }
     }
 }
 
@@ -371,8 +402,8 @@ pub fn kick_slow(self: *Client) void {
 }
 
 // Connection thread only; never hold the queue mutex across a socket write.
-fn drain_outbound(self: *Client) void {
-    const q = self.out orelse return;
+fn drain_outbound(self: *Client) bool {
+    const q = self.out orelse return false;
     var buf: [drain_buf_bytes]u8 = undefined;
     var wrote_any = false;
     while (true) {
@@ -381,7 +412,7 @@ fn drain_outbound(self: *Client) void {
         wrote_any = true;
         self.writer.writeAll(buf[0..n]) catch {
             self.mark_closed();
-            return;
+            return wrote_any;
         };
     }
     if (wrote_any) {
@@ -389,6 +420,7 @@ fn drain_outbound(self: *Client) void {
             self.mark_closed();
         };
     }
+    return wrote_any;
 }
 
 pub fn send_message(self: *Client, id: i8, message: []const u8) !void {
@@ -409,6 +441,9 @@ pub fn send_disconnect(self: *Client, reason: []const u8) !void {
         }
         return;
     }
+    if (self.local) self.local_write_mutex.lockUncancelable(Server.io);
+    defer if (self.local) self.local_write_mutex.unlock(Server.io);
+
     try proto.send_disconnect_to_client(self.writer, reason);
     self.connected.* = false;
 }
@@ -441,12 +476,11 @@ fn send_world(self: *Client) !void {
     assert(self.id >= 0);
     assert(self.local or self.out != null);
     try self.send_packet(std.Io.Writer.writeByte, .{@as(u8, 0x02)});
-    self.drain_outbound();
+    _ = self.drain_outbound();
 
     if (self.local) {
         const size = world.provider.dims().to_array();
-        try proto.send_level_finalize_to_client(self.writer, size[0], size[1], size[2]);
-        try self.writer.flush();
+        try self.send_packet(proto.send_level_finalize_to_client, .{ size[0], size[1], size[2] });
         return;
     }
 
@@ -460,11 +494,11 @@ fn send_world(self: *Client) !void {
     // slow peer stalls only this thread, never the compressor.
     var canceled = false;
     while (!job.base.is_done()) {
-        self.drain_outbound();
+        const drained = self.drain_outbound();
         if (canceled) {
             std.atomic.spinLoopHint();
-        } else {
-            Server.io.sleep(.fromMilliseconds(50), .real) catch |err| switch (err) {
+        } else if (!drained) {
+            Server.io.sleep(.fromMilliseconds(5), .real) catch |err| switch (err) {
                 error.Canceled => {
                     // Keep the Client, connection slot, and outbound storage
                     // alive until the raw compressor thread has dropped every
@@ -475,7 +509,7 @@ fn send_world(self: *Client) !void {
             };
         }
     }
-    self.drain_outbound();
+    _ = self.drain_outbound();
     if (canceled) return error.Canceled;
     if (job.base.err) |e| return e;
 }
@@ -492,7 +526,7 @@ fn send_world_impl(self: *Client) !void {
     const out = self.out orelse return error.WriteFailed;
     const dims = world.provider.dims();
     const volume = dims.volume();
-    var sender = ChunkSender.init(out, &chunk_buf, @intCast(volume + 4));
+    var sender = ChunkSender.init(self, out, &chunk_buf, @intCast(volume + 4));
     try compress_worker.reset(&sender.interface);
 
     // Begin journaling under the exclusive world lock so no mutation can fall
@@ -519,11 +553,14 @@ fn send_world_impl(self: *Client) !void {
         var packet_buf: [1028]u8 = undefined;
         var packet_writer = std.Io.Writer.fixed(&packet_buf);
         try proto.send_level_chunk_to_client(&packet_writer, @intCast(sender.interface.end), &final_chunk, sender.percent());
-        out.append(Server.io, packet_writer.buffered()) catch return error.WriteFailed;
+        try self.append_world_packet(out, packet_writer.buffered());
     }
 
     const size = dims.to_array();
-    try self.send_packet(proto.send_level_finalize_to_client, .{ size[0], size[1], size[2] });
+    var finalize_buf: [16]u8 = undefined;
+    var finalize_writer = std.Io.Writer.fixed(&finalize_buf);
+    try proto.send_level_finalize_to_client(&finalize_writer, size[0], size[1], size[2]);
+    try self.append_world_packet(out, finalize_writer.buffered());
 
     // LevelFinalize is now in the normal queue. Close the capture gap while
     // mutations are excluded, promote journaled packets behind it, then let
@@ -560,7 +597,7 @@ pub fn handshake(self: *Client) !void {
     };
     self.pose.store(.{ .x = initial_spawn.x, .y = initial_spawn.y, .z = initial_spawn.z, .yaw = 0, .pitch = 0 });
     try self.send_packet(proto.send_spawn_to_client, .{&initial_spawn});
-    self.drain_outbound();
+    _ = self.drain_outbound();
 
     // Send existing players to the new joiner before broadcasting the new joiner to others.
     {
@@ -582,13 +619,13 @@ pub fn handshake(self: *Client) !void {
                 .pitch = pose.pitch,
             };
             try self.send_packet(proto.send_spawn_to_client, .{&player_spawn});
-            self.drain_outbound();
+            _ = self.drain_outbound();
         }
     }
 
     const own_pose = self.pose.load();
     try self.send_packet(proto.send_position_to_client, .{ -1, own_pose.x, own_pose.y, own_pose.z, 0, 0 });
-    self.drain_outbound();
+    _ = self.drain_outbound();
 }
 
 fn announce_join(self: *Client) !void {
@@ -604,7 +641,7 @@ fn announce_join(self: *Client) !void {
         .pitch = pose.pitch,
     };
     Server.broadcast_spawn_player(self.id, &spawn);
-    if (!Server.internal_use) {
+    if (!self.local) {
         try self.send_message(self.id, "&eWelcome to the world!");
         var msg: Message = @splat(' ');
         _ = std.fmt.bufPrint(&msg, "&e{s} joined the game", .{self.name[0..self.name_len]}) catch unreachable;
@@ -670,7 +707,7 @@ pub fn finish_login(self: *Client) !void {
             join(.{ .id = @intCast(self.id), .generation = self.generation }, self.name[0..self.name_len]);
         }
     }
-    self.drain_outbound();
+    _ = self.drain_outbound();
 }
 
 fn handle_player(ctx: *anyopaque, event: zb.PlayerIDToServer) !void {
@@ -911,7 +948,7 @@ pub fn read_loop(self: *Client) void {
 
     while (self.is_connected()) {
         _ = self.check_auth_deadline();
-        self.drain_outbound();
+        _ = self.drain_outbound();
         if (self.transport.?.load(.acquire) == .closing) {
             self.mark_closed();
             stream.shutdown(Server.io, .both) catch {};
@@ -929,7 +966,7 @@ pub fn read_loop(self: *Client) void {
                 },
             };
             if (!processed) {
-                self.drain_outbound();
+                _ = self.drain_outbound();
                 self.mark_closed();
                 stream.shutdown(Server.io, .both) catch {};
                 return;

@@ -2,19 +2,20 @@ const std = @import("std");
 const Math = @import("math");
 const assert = std.debug.assert;
 
-const RingSize: u32 = 4096;
-const RingMask: u32 = RingSize - 1;
+const S2cRingSize: u32 = 16384;
+const C2sRingSize: u32 = 4096;
 
 comptime {
-    assert(std.math.isPowerOfTwo(RingSize));
+    assert(std.math.isPowerOfTwo(S2cRingSize));
+    assert(std.math.isPowerOfTwo(C2sRingSize));
 }
 
 pub const FakeConn = struct {
-    s2c: [RingSize]u8 = undefined,
+    s2c: [S2cRingSize]u8 = undefined,
     s2c_head: std.atomic.Value(u32) = .init(0),
     s2c_tail: std.atomic.Value(u32) = .init(0),
 
-    c2s: [RingSize]u8 = undefined,
+    c2s: [C2sRingSize]u8 = undefined,
     c2s_head: std.atomic.Value(u32) = .init(0),
     c2s_tail: std.atomic.Value(u32) = .init(0),
 
@@ -66,21 +67,26 @@ pub const FakeConn = struct {
     }
 
     fn ring_write(buf: []u8, head: *const std.atomic.Value(u32), tail: *std.atomic.Value(u32), data: []const u8) u32 {
+        assert(std.math.isPowerOfTwo(buf.len));
+        const cap: u32 = @intCast(buf.len);
+        const mask: u32 = cap - 1;
         const h = head.load(.acquire);
         const t = tail.load(.monotonic);
-        const space = RingSize - (t -% h);
+        const space = cap - (t -% h);
         const n: u32 = @intCast(Math.min(data.len, @as(usize, space)));
-        for (0..n) |i| buf[(t +% @as(u32, @intCast(i))) & RingMask] = data[i];
+        for (0..n) |i| buf[(t +% @as(u32, @intCast(i))) & mask] = data[i];
         if (n > 0) tail.store(t +% n, .release);
         return n;
     }
 
     fn ring_read(buf: []const u8, head: *std.atomic.Value(u32), tail: *const std.atomic.Value(u32), dest: []u8) u32 {
+        assert(std.math.isPowerOfTwo(buf.len));
+        const mask: u32 = @intCast(buf.len - 1);
         const t = tail.load(.acquire);
         const h = head.load(.monotonic);
         const available = t -% h;
         const n: u32 = @intCast(Math.min(dest.len, @as(usize, available)));
-        for (0..n) |i| dest[i] = buf[(h +% @as(u32, @intCast(i))) & RingMask];
+        for (0..n) |i| dest[i] = buf[(h +% @as(u32, @intCast(i))) & mask];
         if (n > 0) head.store(h +% n, .release);
         return n;
     }
@@ -92,7 +98,19 @@ pub const FakeConn = struct {
         head: *const std.atomic.Value(u32),
         tail: *std.atomic.Value(u32),
     ) std.Io.Writer.Error!usize {
+        assert(std.math.isPowerOfTwo(buf.len));
         const buffered = w.end;
+        var total: usize = buffered;
+        for (data) |slice| total += slice.len;
+
+        const cap: u32 = @intCast(buf.len);
+        const space: usize = cap - (tail.load(.monotonic) -% head.load(.acquire));
+        if (total > space) {
+            // Drop the whole frame rather than leaving a partial packet in the ring.
+            w.end = 0;
+            return error.WriteFailed;
+        }
+
         if (buffered > 0) assert(ring_write(buf, head, tail, w.buffer[0..buffered]) == buffered);
 
         var written: usize = 0;
@@ -119,9 +137,6 @@ pub const FakeConn = struct {
 
     const s2c_writer_vtable: std.Io.Writer.VTable = .{ .drain = s2c_drain };
 
-    // Ring must never fill: in singleplayer, producer and consumer are
-    // synchronized (same thread or tick-drained), so 4 KiB is always enough.
-    // If this assert fires, RingSize needs to grow.
     fn s2c_drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         _ = splat;
         const self: *FakeConn = @alignCast(@fieldParentPtr("server_writer", w));

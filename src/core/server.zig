@@ -235,9 +235,6 @@ pub fn unlock_roster_shared() void {
     roster_lock.unlockShared(io);
 }
 
-/// True when the server is hosted inside the client process for singleplayer.
-pub var internal_use: bool = false;
-
 pub const block_change_sink: world.WorldSimulation.BlockChangeSink = .{ .emit_fn = emit_block_change };
 
 fn emit_block_change(_: ?*anyopaque, change: world.WorldSimulation.BlockChange) void {
@@ -263,13 +260,11 @@ pub fn init(
     var wcfg: WorldConfig = undefined;
     switch (config) {
         .standalone => |standalone| {
-            internal_use = false;
             wcfg = standalone.world;
             server_name = protocol.padded_string(standalone.server_name);
             server_motd = protocol.padded_string(standalone.server_motd);
         },
         .embedded => |embedded| {
-            internal_use = true;
             wcfg = embedded.world;
         },
     }
@@ -708,9 +703,21 @@ pub fn broadcast_player_positions() void {
 /// Process all pending packets from local (singleplayer) clients.
 /// Called each tick instead of running a blocking read_loop thread.
 pub fn drain_local_packets() void {
+    var local_clients: [MaxPlayers]*Client = undefined;
+    var count: usize = 0;
+
+    lock_roster_shared();
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
-        if (client.local) client.drain_packets();
+        if (client.local) {
+            local_clients[count] = client;
+            count += 1;
+        }
+    }
+    unlock_roster_shared();
+
+    for (local_clients[0..count]) |client| {
+        client.drain_packets();
     }
 }
 
