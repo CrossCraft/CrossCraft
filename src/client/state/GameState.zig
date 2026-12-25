@@ -59,6 +59,8 @@ const ae_input = ae.Core.input;
 const log = std.log.scoped(.game);
 
 const caps = capabilities.ClientType(ae);
+const pspsdk = if (caps.networking.local_ip_method == .psp_apctl) @import("pspsdk") else void;
+const zitrus = if (caps.networking.local_ip_method == .n3ds_soc_host_id) @import("zitrus") else void;
 
 const selection_depth_nudge: f32 = 1.0 / 320.0;
 const MpReadStackSize = 512 * 1024;
@@ -652,8 +654,30 @@ fn toggle_lan(self: *@This(), engine: *Engine) void {
         return;
     };
 
+    const local_ip: ?[4]u8 = switch (comptime caps.networking.local_ip_method) {
+        .native => caps.networking.local_ipv4(engine.io),
+        .psp_apctl => blk: {
+            var ip_buf: [16]u8 = undefined;
+            const ip_str = pspsdk.extra.net.getLocalIp(&ip_buf) orelse break :blk null;
+            const parsed = std.Io.net.Ip4Address.parse(ip_str, 0) catch break :blk null;
+            break :blk if (parsed.bytes[0] != 0 and parsed.bytes[0] != 127) parsed.bytes else null;
+        },
+        .n3ds_soc_host_id => blk: {
+            const soc = zitrus.horizon.Io.global.storage.net.soc;
+            if (soc.session == .none) break :blk null;
+            const bytes = soc.sendGetHostId() catch break :blk null;
+            break :blk if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+        },
+        .none => null,
+    };
+
     var msg_buf: [64]u8 = undefined;
-    const msg = std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on port {d}", .{Session.DefaultPort}) catch "&eLocal game hosted on LAN";
+    const msg = if (local_ip) |ip|
+        std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on {d}.{d}.{d}.{d}:{d}", .{
+            ip[0], ip[1], ip[2], ip[3], Session.DefaultPort,
+        }) catch "&eLocal game hosted on LAN"
+    else
+        std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on port {d}", .{Session.DefaultPort}) catch "&eLocal game hosted on LAN";
     self.chat.receive(msg);
     close_pause(self, engine);
 }

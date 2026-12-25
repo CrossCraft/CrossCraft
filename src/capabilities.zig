@@ -24,6 +24,13 @@ const KB: u32 = 1024;
 const NINTENDO_3DS_TOTAL_MEMORY_MB: u32 = 32;
 const WEB_TOTAL_MEMORY_MB: u32 = 192;
 
+pub const LocalIpMethod = enum {
+    native,
+    psp_apctl,
+    n3ds_soc_host_id,
+    none,
+};
+
 pub const HardwareClass = enum {
     desktop,
     psp_phat,
@@ -328,6 +335,12 @@ pub fn ClientType(comptime ae: type) type {
                 .linux, .macos, .windows => true,
                 else => false,
             };
+            pub const local_ip_method: LocalIpMethod = switch (ae.platform) {
+                .linux, .macos, .windows, .nintendo_switch => .native,
+                .psp => .psp_apctl,
+                .nintendo_3ds => .n3ds_soc_host_id,
+                else => .none,
+            };
 
             var session: ?ae.Network.Session = null;
             var connect_priority: ?ae.Util.PriorityScope = null;
@@ -363,6 +376,56 @@ pub fn ClientType(comptime ae: type) type {
                     return;
                 };
                 connect_priority = null;
+            }
+
+            pub fn local_ipv4(io: std.Io) ?[4]u8 {
+                switch (ae.platform) {
+                    .linux, .macos, .nintendo_switch => {
+                        const target: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 80 } };
+                        const stream = target.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return null;
+                        defer stream.close(io);
+
+                        const bytes = switch (stream.socket.address) {
+                            .ip4 => |ip4| ip4.bytes,
+                            .ip6 => return null,
+                        };
+                        return if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+                    },
+                    .windows => {
+                        // std.Io.Threaded returns the pre-connect 0.0.0.0 bind address on Windows AFD sockets.
+                        const ws2_32 = std.os.windows.ws2_32;
+                        const api = struct {
+                            extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) callconv(.winapi) c_int;
+                            extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
+                            extern "ws2_32" fn socket(af: c_int, sock_type: c_int, protocol: c_int) callconv(.winapi) usize;
+                            extern "ws2_32" fn connect(s: usize, name: *const ws2_32.sockaddr.in, namelen: c_int) callconv(.winapi) c_int;
+                            extern "ws2_32" fn getsockname(s: usize, name: *ws2_32.sockaddr.in, namelen: *c_int) callconv(.winapi) c_int;
+                            extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+                        };
+                        var wsa_data: [512]u8 align(8) = undefined;
+                        if (api.WSAStartup(0x0202, &wsa_data) != 0) return null;
+                        defer _ = api.WSACleanup();
+
+                        const sock = api.socket(ws2_32.AF.INET, ws2_32.SOCK.DGRAM, ws2_32.IPPROTO.UDP);
+                        if (sock == std.math.maxInt(usize)) return null;
+                        defer _ = api.closesocket(sock);
+
+                        const target: ws2_32.sockaddr.in = .{
+                            .port = std.mem.nativeToBig(u16, 80),
+                            .addr = @bitCast([4]u8{ 1, 1, 1, 1 }),
+                        };
+                        if (api.connect(sock, &target, @sizeOf(ws2_32.sockaddr.in)) != 0) return null;
+
+                        var local: ws2_32.sockaddr.in = undefined;
+                        var local_len: c_int = @sizeOf(ws2_32.sockaddr.in);
+                        if (api.getsockname(sock, &local, &local_len) != 0) return null;
+                        if (local.family != ws2_32.AF.INET) return null;
+
+                        const bytes: [4]u8 = @bitCast(local.addr);
+                        return if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+                    },
+                    else => return null,
+                }
             }
         };
     };
