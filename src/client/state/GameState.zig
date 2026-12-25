@@ -664,7 +664,7 @@ fn toggle_lan(self: *@This(), engine: *Engine) void {
         },
         .n3ds_soc_host_id => blk: {
             const soc = zitrus.horizon.Io.global.storage.net.soc;
-            if (soc.session == .none) break :blk null;
+            if (soc.session == zitrus.horizon.Session.Client.none) break :blk null;
             const bytes = soc.sendGetHostId() catch break :blk null;
             break :blk if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
         },
