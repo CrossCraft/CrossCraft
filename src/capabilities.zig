@@ -12,6 +12,8 @@ pub const process = struct {
 pub const network = struct {
     /// std sockets are raw AFD handles whose timed receives are unsupported.
     pub const afd_sockets = builtin.os.tag == .windows;
+    /// pspsdk's std.Io panics on batchAwaitConcurrent (used by receiveTimeout).
+    pub const psp_select_sockets = builtin.os.tag == .psp;
 };
 
 /// Evaluated for the build host when imported by the resource pack tool.

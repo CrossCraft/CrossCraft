@@ -57,7 +57,13 @@ fn destroy(context: *anyopaque) void {
 fn start(context: *anyopaque, name: [:0]const u8) !void {
     const self: *Scheduler = @ptrCast(@alignCast(context));
     if (self.executor.mode == .inline_execution) return;
-    try self.executor.start_thread(.{ .name = name, .stack_size = 512 * 1024, .priority = .lowest });
+    // Match the app thread's priority so single-core strict-priority consoles
+    // (PSP, 3DS) neither starve compression nor invert locks shared with network workers.
+    try self.executor.start_thread(.{
+        .name = name,
+        .stack_size = 512 * 1024,
+        .priority = ae.Util.Thread.current_priority(),
+    });
 }
 
 fn submit(context: *anyopaque, request: *Worker.Job) !void {
@@ -124,7 +130,7 @@ fn spawn_host_thread(
     slot.thread = try ae.Util.Thread.spawn(.{
         .name = name,
         .stack_size = stack_size,
-        .priority = .normal,
+        .priority = ae.Util.Thread.current_priority(),
         .allocator = if (caps.networking.thread_uses_pool_allocator) allocator else null,
     }, run_host_thread, .{ entry, context });
     return slot;

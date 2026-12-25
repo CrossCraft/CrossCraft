@@ -414,10 +414,11 @@ fn drain_outbound(self: *Client) bool {
             self.mark_closed();
             return wrote_any;
         };
-    }
-    if (wrote_any) {
+        // Flush any buffered remainder before the next chunk so backends whose
+        // net_write sends header and payload in separate calls cannot split a partial header.
         self.writer.flush() catch {
             self.mark_closed();
+            return wrote_any;
         };
     }
     return wrote_any;
@@ -976,6 +977,55 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
         var bufs = [_][]u8{dst};
         const read = io.operate(.{ .net_read = .{
             .socket_handle = stream.socket.handle,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        const n = (read.net_read catch return .failed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    if (comptime caps.network.psp_select_sockets) {
+        // pspsdk's Io.batchAwaitConcurrent panics, so poll with sceNetInetSelect
+        // before issuing a single net_read.
+        const FdSet = extern struct { fds_bits: [8]u32 };
+        const Timeval = extern struct { tv_sec: u32, tv_usec: u32 };
+        const psp = struct {
+            extern fn sceNetInetSelect(
+                n: c_int,
+                readfds: ?*FdSet,
+                writefds: ?*FdSet,
+                exceptfds: ?*FdSet,
+                timeout: ?*Timeval,
+            ) callconv(.c) c_int;
+            extern fn sceNetInetGetErrno() callconv(.c) c_int;
+        };
+
+        io.checkCancel() catch return .canceled;
+
+        const fd = stream.socket.handle;
+        if (fd < 0 or fd >= 256) return .failed;
+        const fd_u: usize = @intCast(fd);
+        var readfds: FdSet = .{ .fds_bits = @splat(0) };
+        readfds.fds_bits[fd_u >> 5] = @as(u32, 1) << @intCast(fd_u & 31);
+        const sec = @divTrunc(poll_ms, 1000);
+        const usec = @rem(poll_ms, 1000) * 1000;
+        var tv: Timeval = .{
+            .tv_sec = @intCast(Math.min(sec, @as(i64, std.math.maxInt(u32)))),
+            .tv_usec = @intCast(usec),
+        };
+
+        const ready = psp.sceNetInetSelect(fd + 1, &readfds, null, null, &tv);
+        if (ready == 0) return .timeout;
+        if (ready < 0) {
+            const eintr: c_int = 4;
+            if (psp.sceNetInetGetErrno() == eintr) return .timeout;
+            return .failed;
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = fd,
             .data = &bufs,
         } }) catch |err| return switch (err) {
             error.Canceled => .canceled,
