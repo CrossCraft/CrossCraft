@@ -56,6 +56,11 @@ const link_poll_rate_limit_s: f32 = 10.0;
 const server_list_timeout_s: f32 = 10.0;
 const link_start_timeout_s: f32 = 12.0;
 const link_poll_timeout_s: f32 = 8.0;
+// Keep Aether's desktop default so glibc pthread_create fits static TLS (e.g. Vulkan/GLX drivers) while keeping a 64 KiB floor on PSP/3DS.
+const mp_http_stack_size: usize = if ((Util.ThreadConfig{}).stack_size > 64 * 1024)
+    (Util.ThreadConfig{}).stack_size
+else
+    64 * 1024;
 
 const embedded_pack: []const u8 =
     if (build_options.embed_pack) @embedFile("default_pack") else &.{};
@@ -726,7 +731,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
                             .capacity = 1,
                             .thread = .{
                                 .name = "mp_link",
-                                .stack_size = 64 * 1024,
+                                .stack_size = mp_http_stack_size,
                                 .priority = .normal,
                             },
                         }) catch |err| {
@@ -945,7 +950,7 @@ fn start_server_list_fetch(self: *@This(), engine: *Engine) void {
         .capacity = 1,
         .thread = .{
             .name = "mp_list",
-            .stack_size = 64 * 1024,
+            .stack_size = mp_http_stack_size,
             .priority = .normal,
         },
     }) catch |err| {
