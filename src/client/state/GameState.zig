@@ -325,14 +325,15 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
         },
         .multiplayer => {
             Session.mp_connected.store(false, .release);
-            if (Session.mp_stream) |*s| {
-                s.shutdown(engine.io, .both) catch {};
-                s.close(engine.io);
-                Session.mp_stream = null;
-            }
+            // Shutdown unblocks mp_read_thread; close only after join so the reader cannot hit EBADF.
+            if (Session.mp_stream) |*s| s.shutdown(engine.io, .both) catch {};
             if (self.mp_read_thread) |t| {
                 t.join();
                 self.mp_read_thread = null;
+            }
+            if (Session.mp_stream) |*s| {
+                s.close(engine.io);
+                Session.mp_stream = null;
             }
             // PSP reconnects fail unless the networking stack is reinitialized.
             caps.networking.release();
