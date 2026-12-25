@@ -40,6 +40,8 @@ const sign_in_retry_reason = "Sign in to CrossCraft or ClassiCube and rejoin";
 const revoked_device_reason = "Device unlinked; sign in to CrossCraft again";
 const auth_unreachable_reason = "Could not reach CrossCraft Auth service";
 const auth_rate_limited_reason = "CrossCraft Auth rate limited; try again";
+const auth_inactive: u8 = std.math.maxInt(u8);
+const auth_timeout_s: f32 = 12.0;
 
 const MpPhase = enum(u8) { resolving, authenticating, handshaking, retrying };
 
@@ -64,6 +66,8 @@ const LoadTask = struct {
     save_location: []const u8,
     executor: ?*ae.Jobs.Executor = null,
     job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    auth_cancels: [2]CrossCraftAuth.CancelToken = .{ .{}, .{} },
+    active_auth_attempt: std.atomic.Value(u8) = .init(auth_inactive),
 
     fn start(self: *LoadTask, callback: *const fn (*anyopaque) anyerror!void, options: ae.Jobs.Options) !void {
         assert(self.executor == null);
@@ -75,7 +79,10 @@ const LoadTask = struct {
     }
 
     fn join(self: *LoadTask) void {
-        if (self.executor) |executor| executor.deinit();
+        if (self.executor) |executor| {
+            for (&self.auth_cancels) |*cancel| cancel.cancel(self.io);
+            executor.deinit();
+        }
         self.executor = null;
     }
 
@@ -86,7 +93,7 @@ const LoadTask = struct {
 
     fn run_connect(context: *anyopaque) !void {
         const self: *LoadTask = @ptrCast(@alignCast(context));
-        connect_task(self.allocator, self.io, self.seed, self.data_dir);
+        connect_task(self);
     }
 };
 
@@ -162,11 +169,11 @@ fn run_server_task(
     server_ready.store(true, .release);
 }
 
-fn connect_task(alloc: std.mem.Allocator, io: std.Io, seed: u64, data_dir: std.Io.Dir) void {
-    connect_inner(alloc, seed, io, data_dir) catch |err| {
+fn connect_task(task: *LoadTask) void {
+    connect_inner(task) catch |err| {
         log.err("multiplayer connect failed: {}", .{err});
         session_error = err;
-        cleanup_failed_multiplayer_connect(io);
+        cleanup_failed_multiplayer_connect(task.io);
     };
     server_ready.store(true, .release);
 }
@@ -180,7 +187,11 @@ fn cleanup_failed_multiplayer_connect(io: std.Io) void {
     }
 }
 
-fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.Io.Dir) !void {
+fn connect_inner(task: *LoadTask) !void {
+    const alloc = task.allocator;
+    const seed = task.seed;
+    const io = task.io;
+    const data_dir = task.data_dir;
     mp_info_mutex.lockUncancelable(io);
     mp_server_name = @splat(' ');
     mp_server_motd = @splat(' ');
@@ -247,7 +258,11 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
             var kp = (try AuthStore.current.keypair()) orelse return error.MissingDeviceKey;
             defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
 
-            const outcome = CrossCraftAuth.request_join(io, CrossCraftAuth.default_endpoint, &kp, server_addr) catch |err| blk: {
+            const auth_cancel = &task.auth_cancels[attempt];
+            task.active_auth_attempt.store(attempt, .release);
+            defer task.active_auth_attempt.store(auth_inactive, .release);
+
+            const outcome = CrossCraftAuth.request_join(io, CrossCraftAuth.default_endpoint, &kp, server_addr, auth_cancel) catch |err| blk: {
                 log.warn("CrossCraft auth join failed ({}); continuing with blank key", .{err});
                 auth_fallback_reason = auth_unreachable_reason;
                 break :blk null;
@@ -461,6 +476,8 @@ fn capture_disconnect_reason(packet: []const u8) void {
 batcher: SpriteBatcher,
 font_batcher: FontBatcher,
 time: f32,
+auth_elapsed: f32,
+tracked_auth_attempt: u8,
 server_task: LoadTask,
 server_notified: bool,
 render_alloc: std.mem.Allocator,
@@ -491,6 +508,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.batcher = try SpriteBatcher.init(render_alloc);
     self.font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
     self.time = 0;
+    self.auth_elapsed = 0;
+    self.tracked_auth_attempt = auth_inactive;
     self.server_notified = false;
 
     const io = engine.io;
@@ -561,6 +580,24 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
 fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
     self.time += dt;
+    if (Session.mode == .multiplayer) {
+        const active_attempt = self.server_task.active_auth_attempt.load(.acquire);
+        if (active_attempt != auth_inactive) {
+            assert(active_attempt < self.server_task.auth_cancels.len);
+            if (self.tracked_auth_attempt != active_attempt) {
+                self.tracked_auth_attempt = active_attempt;
+                self.auth_elapsed = 0;
+            }
+            self.auth_elapsed += dt;
+            if (self.auth_elapsed >= auth_timeout_s and !self.server_task.auth_cancels[active_attempt].is_canceled()) {
+                log.warn("CrossCraft auth timed out after {d:.1}s; canceling", .{self.auth_elapsed});
+                self.server_task.auth_cancels[active_attempt].cancel(engine.io);
+            }
+        } else {
+            self.tracked_auth_attempt = auth_inactive;
+            self.auth_elapsed = 0;
+        }
+    }
     try prepare_batches(self, engine.io);
 }
 

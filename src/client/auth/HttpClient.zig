@@ -12,8 +12,21 @@ const caps = capabilities.ClientType(ae);
 pub const max_header_bytes: usize = 4096;
 const max_request_bytes: usize = 1024;
 const max_lookup_candidates: usize = 8;
+const dns_cache_ttl_ms: i64 = 60_000;
 const poll_slice_ms: i64 = 250;
 const connect_cancel_poll_ms: i64 = 50;
+
+const DnsCache = struct {
+    mutex: std.Io.Mutex = .init,
+    host_buf: [std.Io.net.HostName.max_len]u8 = undefined,
+    host_len: usize = 0,
+    port: u16 = 0,
+    addrs: [max_lookup_candidates]std.Io.net.IpAddress = undefined,
+    addr_count: usize = 0,
+    expires_ms: i64 = 0,
+};
+
+var dns_cache: DnsCache = .{};
 
 pub const CancelToken = struct {
     canceled: std.atomic.Value(bool) = .init(false),
@@ -81,35 +94,60 @@ pub fn resolve_host(io: std.Io, host: []const u8, port: u16, out: []std.Io.net.I
     const hostname = try std.Io.net.HostName.init(host);
     var lookup_buf: [64]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buf);
-    // Run lookup concurrently with draining so responses exceeding lookup_buf never deadlock.
-    var lookup_future = io.async(std.Io.net.HostName.lookup, .{ hostname, io, &lookup_queue, .{ .port = port } });
 
     var count: usize = 0;
     var ip6_candidates: [max_lookup_candidates]std.Io.net.IpAddress = undefined;
     var ip6_count: usize = 0;
     const ip6_cap = Math.min(out.len, ip6_candidates.len);
 
-    while (lookup_queue.getOneUncancelable(io)) |entry| {
-        switch (entry) {
-            .address => |addr| {
-                const normalized = normalize_ip(addr);
-                switch (normalized) {
-                    .ip4 => if (count < out.len) {
-                        out[count] = normalized;
-                        count += 1;
-                    },
-                    .ip6 => if (ip6_count < ip6_cap) {
-                        ip6_candidates[ip6_count] = normalized;
-                        ip6_count += 1;
-                    },
-                }
-            },
-            .canonical_name => {},
+    if (comptime caps.networking.async_dns_lookup) {
+        // Run lookup concurrently on desktop so responses exceeding lookup_buf never deadlock.
+        var lookup_future = io.async(std.Io.net.HostName.lookup, .{ hostname, io, &lookup_queue, .{ .port = port } });
+        while (lookup_queue.getOneUncancelable(io)) |entry| {
+            switch (entry) {
+                .address => |addr| {
+                    const normalized = normalize_ip(addr);
+                    switch (normalized) {
+                        .ip4 => if (count < out.len) {
+                            out[count] = normalized;
+                            count += 1;
+                        },
+                        .ip6 => if (ip6_count < ip6_cap) {
+                            ip6_candidates[ip6_count] = normalized;
+                            ip6_count += 1;
+                        },
+                    }
+                },
+                .canonical_name => {},
+            }
+        } else |err| switch (err) {
+            error.Closed => {},
         }
-    } else |err| switch (err) {
-        error.Closed => {},
+        try lookup_future.await(io);
+    } else {
+        const lookup_res = hostname.lookup(io, &lookup_queue, .{ .port = port });
+        while (lookup_queue.getOneUncancelable(io)) |entry| {
+            switch (entry) {
+                .address => |addr| {
+                    const normalized = normalize_ip(addr);
+                    switch (normalized) {
+                        .ip4 => if (count < out.len) {
+                            out[count] = normalized;
+                            count += 1;
+                        },
+                        .ip6 => if (ip6_count < ip6_cap) {
+                            ip6_candidates[ip6_count] = normalized;
+                            ip6_count += 1;
+                        },
+                    }
+                },
+                .canonical_name => {},
+            }
+        } else |err| switch (err) {
+            error.Closed => {},
+        }
+        try lookup_res;
     }
-    try lookup_future.await(io);
 
     var ip6_i: usize = 0;
     while (count < out.len and ip6_i < ip6_count) : (ip6_i += 1) {
@@ -251,68 +289,124 @@ pub fn get(io: std.Io, req: Request, body_buf: []u8) !Response {
     if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
 
     var candidates: [max_lookup_candidates]std.Io.net.IpAddress = undefined;
-    const candidate_count = try resolve_host(io, req.host, req.port, &candidates);
+    var candidate_count: usize = 0;
+    var used_dns_cache = false;
+    if (std.Io.net.IpAddress.parse(bare_host, req.port)) |parsed| {
+        candidates[0] = normalize_ip(parsed);
+        candidate_count = 1;
+    } else |_| {
+        const cache_now_ms: i64 = @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds());
+        dns_cache.mutex.lockUncancelable(io);
+        if (dns_cache.addr_count > 0 and
+            dns_cache.port == req.port and
+            cache_now_ms < dns_cache.expires_ms and
+            std.ascii.eqlIgnoreCase(dns_cache.host_buf[0..dns_cache.host_len], bare_host))
+        {
+            candidate_count = dns_cache.addr_count;
+            @memcpy(candidates[0..candidate_count], dns_cache.addrs[0..candidate_count]);
+            used_dns_cache = true;
+        }
+        dns_cache.mutex.unlock(io);
 
-    const connect_deadline_ms: i64 = @as(i64, @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds())) +
-        @as(i64, req.connect_timeout_ms);
+        if (!used_dns_cache) {
+            candidate_count = try resolve_host(io, req.host, req.port, &candidates);
+            if (bare_host.len <= dns_cache.host_buf.len) {
+                const store_now_ms: i64 = @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds());
+                dns_cache.mutex.lockUncancelable(io);
+                @memcpy(dns_cache.host_buf[0..bare_host.len], bare_host);
+                dns_cache.host_len = bare_host.len;
+                dns_cache.port = req.port;
+                @memcpy(dns_cache.addrs[0..candidate_count], candidates[0..candidate_count]);
+                dns_cache.addr_count = candidate_count;
+                dns_cache.expires_ms = store_now_ms + dns_cache_ttl_ms;
+                dns_cache.mutex.unlock(io);
+            }
+        }
+    }
+    assert(candidate_count > 0 and candidate_count <= candidates.len);
+
     var stream_opt: ?std.Io.net.Stream = null;
     var last_connect_err: ?anyerror = null;
-    for (candidates[0..candidate_count]) |addr| {
-        if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
-        const res = blk: {
-            if (comptime caps.networking.connect_timeout) {
-                const remaining_ms = connect_deadline_ms -
-                    @as(i64, @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds()));
-                if (remaining_ms <= 0) break :blk error.Timeout;
+    connect_round: while (true) {
+        const connect_deadline_ms: i64 = @as(i64, @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds())) +
+            @as(i64, req.connect_timeout_ms);
+        for (candidates[0..candidate_count]) |addr| {
+            if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
+            const res = blk: {
+                if (comptime caps.networking.connect_timeout) {
+                    const remaining_ms = connect_deadline_ms -
+                        @as(i64, @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds()));
+                    if (remaining_ms <= 0) break :blk error.Timeout;
 
-                const ConnectEvent = union(enum) {
-                    connect: std.Io.net.IpAddress.ConnectError!std.Io.net.Stream,
-                    timer: std.Io.Cancelable!void,
-                };
-                var sel_buf: [2]ConnectEvent = undefined;
-                var sel = std.Io.Select(ConnectEvent).init(io, &sel_buf);
-                var started = false;
-                defer if (started) {
-                    while (sel.cancel()) |extra| {
-                        switch (extra) {
-                            .connect => |maybe_stream| if (maybe_stream) |s| s.close(io) else |_| {},
-                            .timer => {},
+                    const ConnectEvent = union(enum) {
+                        connect: std.Io.net.IpAddress.ConnectError!std.Io.net.Stream,
+                        timer: std.Io.Cancelable!void,
+                    };
+                    var sel_buf: [2]ConnectEvent = undefined;
+                    var sel = std.Io.Select(ConnectEvent).init(io, &sel_buf);
+                    var started = false;
+                    defer if (started) {
+                        while (sel.cancel()) |extra| {
+                            switch (extra) {
+                                .connect => |maybe_stream| if (maybe_stream) |s| s.close(io) else |_| {},
+                                .timer => {},
+                            }
                         }
-                    }
-                };
+                    };
 
-                if (sel.concurrent(.connect, std.Io.net.IpAddress.connect, .{ &addr, io, .{ .mode = .stream } })) {
-                    started = true;
-                    if (sel.concurrent(.timer, wait_connect_deadline, .{ io, connect_deadline_ms, req.cancel })) {
-                        const first = sel.await() catch |err| break :blk err;
-                        break :blk switch (first) {
-                            .connect => |conn_res| conn_res,
-                            .timer => |timer_res| if (timer_res) blk_timer: {
-                                if (req.cancel) |c| if (c.is_canceled()) break :blk_timer error.Canceled;
-                                break :blk_timer error.Timeout;
-                            } else |err| err,
-                        };
-                    } else |_| {
-                        // Timer task unavailable; wait for the connect task directly.
-                        const first = sel.await() catch |err| break :blk err;
-                        break :blk switch (first) {
-                            .connect => |conn_res| conn_res,
-                            .timer => unreachable,
-                        };
-                    }
-                } else |_| {}
+                    if (sel.concurrent(.connect, std.Io.net.IpAddress.connect, .{ &addr, io, .{ .mode = .stream } })) {
+                        started = true;
+                        if (sel.concurrent(.timer, wait_connect_deadline, .{ io, connect_deadline_ms, req.cancel })) {
+                            const first = sel.await() catch |err| break :blk err;
+                            break :blk switch (first) {
+                                .connect => |conn_res| conn_res,
+                                .timer => |timer_res| if (timer_res) blk_timer: {
+                                    if (req.cancel) |c| if (c.is_canceled()) break :blk_timer error.Canceled;
+                                    break :blk_timer error.Timeout;
+                                } else |err| err,
+                            };
+                        } else |_| {
+                            // Timer task unavailable; wait for the connect task directly.
+                            const first = sel.await() catch |err| break :blk err;
+                            break :blk switch (first) {
+                                .connect => |conn_res| conn_res,
+                                .timer => unreachable,
+                            };
+                        }
+                    } else |_| {}
+                }
+                break :blk addr.connect(io, .{ .mode = .stream });
+            };
+            if (res) |s| {
+                stream_opt = s;
+                break :connect_round;
+            } else |err| {
+                last_connect_err = err;
+                switch (err) {
+                    error.Timeout, error.Canceled => break :connect_round,
+                    else => {},
+                }
             }
-            break :blk addr.connect(io, .{ .mode = .stream });
-        };
-        if (res) |s| {
-            stream_opt = s;
-            break;
-        } else |err| {
-            last_connect_err = err;
-            switch (err) {
-                error.Timeout, error.Canceled => break,
-                else => {},
-            }
+        }
+        if (!used_dns_cache) break;
+        used_dns_cache = false;
+        dns_cache.mutex.lockUncancelable(io);
+        if (dns_cache.port == req.port and std.ascii.eqlIgnoreCase(dns_cache.host_buf[0..dns_cache.host_len], bare_host)) {
+            dns_cache.addr_count = 0;
+        }
+        dns_cache.mutex.unlock(io);
+        if (req.cancel) |c| if (c.is_canceled()) return error.Canceled;
+        candidate_count = try resolve_host(io, req.host, req.port, &candidates);
+        if (bare_host.len <= dns_cache.host_buf.len) {
+            const store_now_ms: i64 = @intCast(std.Io.Clock.Timestamp.now(io, .boot).raw.toMilliseconds());
+            dns_cache.mutex.lockUncancelable(io);
+            @memcpy(dns_cache.host_buf[0..bare_host.len], bare_host);
+            dns_cache.host_len = bare_host.len;
+            dns_cache.port = req.port;
+            @memcpy(dns_cache.addrs[0..candidate_count], candidates[0..candidate_count]);
+            dns_cache.addr_count = candidate_count;
+            dns_cache.expires_ms = store_now_ms + dns_cache_ttl_ms;
+            dns_cache.mutex.unlock(io);
         }
     }
     const stream = stream_opt orelse return last_connect_err orelse error.ConnectionRefused;

@@ -126,12 +126,15 @@ pub fn format_server_address(addr: std.Io.net.IpAddress, buf: *[max_server_addr_
     return try std.fmt.bufPrint(buf, "{f}", .{normalized});
 }
 
-pub fn fetch_challenge(io: std.Io, endpoint: Endpoint) !Nonce {
+pub fn fetch_challenge(io: std.Io, endpoint: Endpoint, cancel: ?*CancelToken) !Nonce {
     var body_buf: [auth_response_max_bytes]u8 = undefined;
     const response = try HttpClient.get(io, .{
         .host = endpoint.host,
         .port = endpoint.port,
         .path = "/api/v1/challenge",
+        .connect_timeout_ms = 3_000,
+        .read_timeout_ms = 5_000,
+        .cancel = cancel,
     }, &body_buf);
     if (response.status == 429) return error.RateLimited;
     if (response.status != 200) return error.UnexpectedHttpStatus;
@@ -165,13 +168,13 @@ pub fn sign_join(kp: *const Ed25519.KeyPair, nonce: []const u8, server_addr: []c
     return std.fmt.bytesToHex(sig.toBytes(), .lower);
 }
 
-pub fn request_join(io: std.Io, endpoint: Endpoint, kp: *const Ed25519.KeyPair, server_addr: []const u8) !JoinOutcome {
+pub fn request_join(io: std.Io, endpoint: Endpoint, kp: *const Ed25519.KeyPair, server_addr: []const u8, cancel: ?*CancelToken) !JoinOutcome {
     assert(server_addr.len > 0 and server_addr.len <= max_server_addr_len);
     const pk_hex = AuthStore.public_key_hex(kp.public_key);
 
     var attempt: u8 = 0;
     while (attempt < 2) : (attempt += 1) {
-        const nonce = fetch_challenge(io, endpoint) catch |err| switch (err) {
+        const nonce = fetch_challenge(io, endpoint, cancel) catch |err| switch (err) {
             error.RateLimited => return .rate_limited,
             else => return err,
         };
@@ -195,6 +198,9 @@ pub fn request_join(io: std.Io, endpoint: Endpoint, kp: *const Ed25519.KeyPair, 
             .host = endpoint.host,
             .port = endpoint.port,
             .path = path_writer.buffered(),
+            .connect_timeout_ms = 3_000,
+            .read_timeout_ms = 5_000,
+            .cancel = cancel,
         }, &body_buf);
 
         switch (response.status) {

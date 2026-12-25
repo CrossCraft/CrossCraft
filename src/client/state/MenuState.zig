@@ -53,6 +53,9 @@ const log = std.log.scoped(.menu);
 const default_create_world_name = "world";
 const link_poll_interval_s: f32 = 4.0;
 const link_poll_rate_limit_s: f32 = 10.0;
+const server_list_timeout_s: f32 = 10.0;
+const link_start_timeout_s: f32 = 12.0;
+const link_poll_timeout_s: f32 = 8.0;
 
 const embedded_pack: []const u8 =
     if (build_options.embed_pack) @embedFile("default_pack") else &.{};
@@ -211,6 +214,8 @@ ui_repeat: ui_input.Repeat,
 sl_entry_count: u8,
 sl_status: ServerList.Status,
 sl_task: ServerListTask,
+sl_task_elapsed: f32,
+sl_task_timed_out: bool,
 mp_net: MpNetState,
 
 auth_fingerprint: ?[AuthStore.fingerprint_len]u8,
@@ -220,6 +225,7 @@ link_status: LinkDevice.Status,
 link_code: CrossCraftAuth.LinkCode,
 link_poll_timer: f32,
 link_task: LinkTask,
+link_task_elapsed: f32,
 
 dc_ip: [DirectConnect.IpMax]u8,
 dc_ip_len: u8,
@@ -322,6 +328,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.sl_entry_count = 0;
     self.sl_status = .loading;
     self.sl_task = .{};
+    self.sl_task_elapsed = 0;
+    self.sl_task_timed_out = false;
     self.mp_net = .unowned;
     self.auth_fingerprint = null;
     self.acct_confirm_unlink = false;
@@ -330,6 +338,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.link_code = .{};
     self.link_poll_timer = 0;
     self.link_task = .{};
+    self.link_task_elapsed = 0;
     self.dc_ip_len = 0;
     self.dc_name_len = 0;
     self.options_rd_view = @floatFromInt(Options.capped_render_distance());
@@ -597,7 +606,18 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     }
     if (!self.inited) return;
 
+    if (self.sl_task.executor != null and !self.sl_task.job.is_done()) {
+        self.sl_task_elapsed += dt;
+        if (self.sl_task_elapsed >= server_list_timeout_s and !self.sl_task.cancel.is_canceled()) {
+            log.warn("server list fetch timed out after {d:.1}s; canceling", .{self.sl_task_elapsed});
+            self.sl_task_timed_out = true;
+            self.sl_task.cancel.cancel(engine.io);
+        }
+    }
     if (self.sl_task.executor != null and self.sl_task.job.is_done()) {
+        const timed_out = self.sl_task_timed_out;
+        self.sl_task_elapsed = 0;
+        self.sl_task_timed_out = false;
         self.sl_task.join();
         if (self.mp_net == .releasing) {
             self.sl_entry_count = 0;
@@ -607,7 +627,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             self.sl_entry_count = self.sl_task.count;
             self.sl_status = .ready;
         } else |err| switch (err) {
-            error.Canceled => if (self.sl_task.cancel.is_canceled()) {
+            error.Canceled => if (self.sl_task.cancel.is_canceled() and !timed_out) {
                 self.start_server_list_fetch(engine);
             } else {
                 self.sl_entry_count = 0;
@@ -623,16 +643,26 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             },
         }
     }
+    if (self.link_task.phase == .running and !self.link_task.job.is_done()) {
+        self.link_task_elapsed += dt;
+        const limit_s: f32 = if (self.link_task.op == .start) link_start_timeout_s else link_poll_timeout_s;
+        if (self.link_task_elapsed >= limit_s and !self.link_task.cancel.is_canceled()) {
+            log.warn("device link {s} timed out after {d:.1}s; canceling", .{ @tagName(self.link_task.op), self.link_task_elapsed });
+            self.link_task.cancel.cancel(engine.io);
+        }
+    }
     if (self.link_task.phase != .idle and self.link_task.job.is_done()) {
         assert(self.link_task.executor != null);
         const closing = self.link_task.phase == .closing;
-        self.link_task.phase = .idle;
+        const completed_op = self.link_task.op;
+        const completed_result = self.link_task.result;
+        // Join immediately so console workers do not sit in a high-priority futex poll loop between retries.
+        self.link_task.join();
+        self.link_task_elapsed = 0;
         if (closing or self.active_screen != .link_device) {
-            self.link_task.join();
             self.release_mp_net_if_idle();
         } else {
-            const completed_op = self.link_task.op;
-            switch (self.link_task.result) {
+            switch (completed_result) {
                 .code => |code| {
                     assert(completed_op == .start);
                     self.link_code = code;
@@ -645,7 +675,6 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
                     self.link_poll_timer = link_poll_interval_s;
                 },
                 .linked => |name| {
-                    self.link_task.join();
                     if (AuthStore.current.mark_crosscraft_linked(engine.io, engine.dirs.data, name.slice())) {
                         enter_account(self);
                     } else |err| {
@@ -678,9 +707,9 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             };
             if (next_op) |op| {
                 assert(self.mp_net == .owned);
+                assert(self.link_task.executor == null);
                 var ready = true;
                 if (op == .start) {
-                    assert(self.link_task.executor == null);
                     if (AuthStore.current.ensure_public_key(engine.io, engine.dirs.data)) |pk| {
                         self.link_task.pk = pk;
                         self.auth_fingerprint = AuthStore.fingerprint(pk);
@@ -693,25 +722,24 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
                 }
                 if (ready) {
                     const started = blk: {
-                        if (self.link_task.executor == null) {
-                            self.link_task.executor = ae.Jobs.Executor.init(engine.allocator(.user), engine.io, .{
-                                .capacity = 1,
-                                .thread = .{
-                                    .name = "mp_link",
-                                    .stack_size = 64 * 1024,
-                                    .priority = .normal,
-                                },
-                            }) catch |err| {
-                                log.warn("link executor init failed: {}", .{err});
-                                break :blk false;
-                            };
-                        }
+                        self.link_task.executor = ae.Jobs.Executor.init(engine.allocator(.user), engine.io, .{
+                            .capacity = 1,
+                            .thread = .{
+                                .name = "mp_link",
+                                .stack_size = 64 * 1024,
+                                .priority = .normal,
+                            },
+                        }) catch |err| {
+                            log.warn("link executor init failed: {}", .{err});
+                            break :blk false;
+                        };
                         self.link_task.io = engine.io;
                         self.link_task.op = op;
                         self.link_task.cancel = .{};
                         self.link_task.result = .failed;
                         self.link_task.job = .{ .context = &self.link_task, .run = LinkTask.run };
                         self.link_task.phase = .running;
+                        self.link_task_elapsed = 0;
                         self.link_task.executor.?.submit(&self.link_task.job) catch |err| {
                             log.warn("link job submit failed: {}", .{err});
                             self.link_task.phase = .idle;
@@ -904,6 +932,8 @@ fn start_server_list_fetch(self: *@This(), engine: *Engine) void {
     if (self.sl_task.executor != null) return;
     self.sl_entry_count = 0;
     self.sl_status = .loading;
+    self.sl_task_elapsed = 0;
+    self.sl_task_timed_out = false;
 
     const alloc = engine.allocator(.user);
     self.sl_task.allocator = alloc;

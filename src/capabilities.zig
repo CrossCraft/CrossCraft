@@ -335,6 +335,12 @@ pub fn ClientType(comptime ae: type) type {
                 .linux, .macos, .windows => true,
                 else => false,
             };
+            /// Console Io backends spawn heavy or racy threads for io.async; their DNS
+            /// lookups fit in a 64-entry queue without a concurrent drainer.
+            pub const async_dns_lookup = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
             pub const local_ip_method: LocalIpMethod = switch (ae.platform) {
                 .linux, .macos, .windows, .nintendo_switch => .native,
                 .psp => .psp_apctl,
