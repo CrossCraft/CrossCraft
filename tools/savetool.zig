@@ -9,7 +9,7 @@ const core = @import("core");
 const Math = @import("math");
 
 const World = core.World;
-const WorldData = World.WorldData;
+const WorldProvider = World.WorldProvider;
 const SaveFormat = World.SaveFormat;
 const CompressWorker = core.CompressWorker;
 
@@ -43,13 +43,11 @@ pub fn main(init: std.process.Init) !void {
     try CompressWorker.init(gpa, io);
     defer CompressWorker.deinit();
 
-    var data: WorldData = undefined;
-    try data.init_in_place(gpa, legacy_dims, 0);
+    var data: WorldProvider = undefined;
+    try data.init_fixed_in_place(gpa, legacy_dims, 0);
     defer data.deinit();
 
     try load_legacy_ccc(io, gpa, input_path, &data);
-    data.compute_chunk_counts();
-    data.compute_light_map();
     data.stamp_creation_metadata(io);
     set_world_name(&data, output_path);
 
@@ -64,7 +62,7 @@ fn load_legacy_ccc(
     io: std.Io,
     allocator: std.mem.Allocator,
     input_path: []const u8,
-    data: *WorldData,
+    data: *WorldProvider,
 ) !void {
     const file = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer file.close(io);
@@ -101,7 +99,7 @@ fn load_legacy_ccc(
             const blocks = legacy_bytes[LegacyVersionBytes + LegacyDimensionsBytes ..][0..WorldVolume];
             if (version == 3) {
                 var reader = std.Io.Reader.fixed(blocks);
-                try data.read_blocks_yzx(&reader);
+                try data.import_yzx(allocator, &reader);
                 return;
             }
             break :blk blocks;
@@ -122,32 +120,35 @@ fn validate_legacy_dimensions(raw_dimensions: []const u8) !void {
     }
 }
 
-fn scatter_legacy_blocks(legacy_blocks: []const u8, data: *WorldData) void {
+fn scatter_legacy_blocks(legacy_blocks: []const u8, data: *WorldProvider) void {
     assert(legacy_blocks.len == WorldVolume);
-    for (0..data.dims.length) |x| {
-        for (0..data.dims.height) |y| {
-            for (0..data.dims.depth) |z| {
-                const source_idx = (x * data.dims.depth * data.dims.height) + (z * data.dims.height) + y;
-                const dest_idx = data.dims.block_index(@intCast(x), @intCast(y), @intCast(z));
-                data.blocks[dest_idx] = @fromBackingInt(legacy_blocks[source_idx]);
+    const dims = data.dims();
+    for (0..dims.length) |x| {
+        for (0..dims.height) |y| {
+            for (0..dims.depth) |z| {
+                const source_idx = (x * dims.depth * dims.height) + (z * dims.height) + y;
+                const dest_idx = dims.block_index(@intCast(x), @intCast(y), @intCast(z));
+                data.classic.storage.fixed[dest_idx] = @fromBackingInt(legacy_blocks[source_idx]);
             }
         }
     }
+    data.classic.compute_derived_fixed();
 }
 
-fn set_world_name(data: *WorldData, output_path: []const u8) void {
-    @memset(&data.name, 0);
+fn set_world_name(data: *WorldProvider, output_path: []const u8) void {
+    const meta = data.meta();
+    @memset(&meta.name, 0);
 
     const base = std.fs.path.basenameWindows(output_path);
     const stem = base[0 .. std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len];
     const source_name = if (stem.len == 0) DefaultWorldName else stem;
-    const name_len = Math.min(source_name.len, data.name.len);
+    const name_len = Math.min(source_name.len, meta.name.len);
 
-    @memcpy(data.name[0..name_len], source_name[0..name_len]);
-    data.name_len = @intCast(name_len);
+    @memcpy(meta.name[0..name_len], source_name[0..name_len]);
+    meta.name_len = @intCast(name_len);
 }
 
-fn save_classic_world(io: std.Io, output_path: []const u8, data: *WorldData) !void {
+fn save_classic_world(io: std.Io, output_path: []const u8, data: *WorldProvider) !void {
     const file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
     defer file.close(io);
 
@@ -157,17 +158,18 @@ fn save_classic_world(io: std.Io, output_path: []const u8, data: *WorldData) !vo
     const now_ns: i64 = @truncate(std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds);
     const now_ms = @divTrunc(now_ns, std.time.ns_per_ms);
     const format: SaveFormat = .{ .classic_cw = .{} };
+    const meta = data.meta_const();
 
     try format.save_world(.{
-        .dims = data.dims,
-        .seed = data.seed,
-        .tick_count = data.tick_count,
+        .dims = data.dims(),
+        .seed = meta.seed,
+        .tick_count = meta.tick_count,
         .world = data,
         .io = io,
-        .name = data.name[0..data.name_len],
-        .uuid = data.uuid,
+        .name = meta.name[0..meta.name_len],
+        .uuid = meta.uuid,
         .spawn = data.find_spawn(io),
-        .time_created = data.time_created,
+        .time_created = meta.time_created,
         .last_modified = now_ms,
     }, &writer.interface);
 }

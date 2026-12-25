@@ -44,7 +44,7 @@ pub fn key_is_safe(key: []const u8) bool {
 }
 
 fn box_in_world(box: Regions.Box) bool {
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     return box.x1 < dims.length and box.y1 < dims.height and box.z1 < dims.depth;
 }
 
@@ -147,7 +147,7 @@ pub const Registry = struct {
         var index: u32 = 0;
         while (index < volume) : (index += 1) {
             const cell = cell_at(box, index);
-            cells[index] = @backingInt(world.data.get_block(cell[0], cell[1], cell[2]));
+            cells[index] = @backingInt(world.provider.get_block(cell[0], cell[1], cell[2]));
         }
         world.unlock_world_shared();
 
@@ -188,9 +188,9 @@ pub const Registry = struct {
             .y1 = box.y1,
             .z1 = box.z1,
             .uuid = format_world_uuid(&world_uuid),
-            .length = world.data.dims.length,
-            .height = world.data.dims.height,
-            .depth = world.data.dims.depth,
+            .length = world.provider.dims().length,
+            .height = world.provider.dims().height,
+            .depth = world.provider.dims().depth,
         };
         var body: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&body);
@@ -275,7 +275,7 @@ fn fire_done(owner: *Plugins, plugin: *Plugins.Plugin, done_ref: i32, ok: bool) 
 }
 
 fn format_world_uuid(buf: *[36]u8) []const u8 {
-    return (Manifest.Uuid{ .bytes = world.data.uuid }).format(buf);
+    return (Manifest.Uuid{ .bytes = world.provider.meta_const().uuid }).format(buf);
 }
 
 fn read_template(dir: std.Io.Dir, path: []const u8, alloc: std.mem.Allocator, expected: usize) ?[]u8 {
@@ -326,7 +326,7 @@ fn recover_one(alloc: std.mem.Allocator, data_dir: std.Io.Dir, record_name: []co
 
     const record = parsed.value;
 
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     var world_uuid: [36]u8 = undefined;
     const identity_ok = record.length == dims.length and record.height == dims.height and record.depth == dims.depth and
         std.mem.eql(u8, record.uuid, format_world_uuid(&world_uuid));
@@ -365,7 +365,7 @@ fn recover_one(alloc: std.mem.Allocator, data_dir: std.Io.Dir, record_name: []co
     var index: u32 = 0;
     while (index < volume) : (index += 1) {
         const cell = cell_at(box, index);
-        world.data.apply_block(cell[0], cell[1], cell[2], @fromBackingInt(@intCast(cells[index])));
+        world.provider.apply_block(cell[0], cell[1], cell[2], @fromBackingInt(@intCast(cells[index])));
     }
     world.unlock_world();
     world.save();

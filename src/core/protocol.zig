@@ -38,11 +38,11 @@ pub fn packet_length_to_client(packet_id: u8) !u16 {
     };
 }
 
-pub fn send_player_id_to_server(writer: *Writer, username: []const u8) !void {
+pub fn send_player_id_to_server(writer: *Writer, username: []const u8, key: []const u8) !void {
     var packet = zb.PlayerIDToServer{
         .protocol_version = 0x07,
         .username = padded_string(username),
-        .key = @splat(' '),
+        .key = padded_string(key),
         .extension = 0,
     };
     try packet.write(writer);

@@ -16,7 +16,7 @@ pub fn liquid_at_point(px: f32, py: f32, pz: f32) ?Liquid {
     const fx = Math.floor(px);
     const fy = Math.floor(py);
     const fz = Math.floor(pz);
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     // Reject NaN/extreme coordinates before @intFromFloat.
     if (fx < 0.0 or fx >= @as(f32, @floatFromInt(dims.length))) return null;
     if (fy < 0.0 or fy >= @as(f32, @floatFromInt(dims.height))) return null;
@@ -24,7 +24,7 @@ pub fn liquid_at_point(px: f32, py: f32, pz: f32) ?Liquid {
     const bx: i32 = @intFromFloat(fx);
     const by: i32 = @intFromFloat(fy);
     const bz: i32 = @intFromFloat(fz);
-    const block = World.data.get_block(@intCast(bx), @intCast(by), @intCast(bz));
+    const block = World.provider.get_block(bx, by, bz);
     return classify_liquid(block);
 }
 
@@ -51,7 +51,7 @@ fn zone_liquid(px: f32, pz: f32, by0: i32, by1: i32) ?Liquid {
     const max_bx = world_coord(px + HalfW);
     const min_bz = world_coord(pz - HalfW);
     const max_bz = world_coord(pz + HalfW);
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     const height: i32 = @intCast(dims.height);
     const length: i32 = @intCast(dims.length);
     const depth: i32 = @intCast(dims.depth);
@@ -65,7 +65,7 @@ fn zone_liquid(px: f32, pz: f32, by0: i32, by1: i32) ?Liquid {
             var bz: i32 = min_bz;
             while (bz <= max_bz) : (bz += 1) {
                 if (bz < 0 or bz >= depth) continue;
-                const block = World.data.get_block(@intCast(bx), @intCast(by), @intCast(bz));
+                const block = World.provider.get_block(bx, by, bz);
                 if (classify_liquid(block)) |liq| return liq;
             }
         }
@@ -96,7 +96,7 @@ pub fn move_and_collide(
     was_on_ground: bool,
 ) MoveResult {
     return physics.move_and_wall_slide(
-        &World.data,
+        &World.provider,
         .{ px, py, pz },
         .{ dx, dy, dz },
         HalfW,
@@ -108,7 +108,7 @@ pub fn move_and_collide(
 
 /// For checks outside the physics tick; movement returns its own on_ground state.
 pub fn on_ground(px: f32, py: f32, pz: f32) bool {
-    return physics.is_on_ground(&World.data, .{ px, py, pz }, HalfW, Height);
+    return physics.is_on_ground(&World.provider, .{ px, py, pz }, HalfW, Height);
 }
 
 /// Allows airborne step-ups when leaving water; grounded movement handles its own.
@@ -119,7 +119,7 @@ pub fn try_step_up(
     dx: f32,
     dz: f32,
 ) ?struct { x: f32, y: f32, z: f32 } {
-    const p = physics.try_step_up(&World.data, .{ px, py, pz }, dx, dz, HalfW, Height, StepHeight) orelse return null;
+    const p = physics.try_step_up(&World.provider, .{ px, py, pz }, dx, dz, HalfW, Height, StepHeight) orelse return null;
     return .{ .x = p[0], .y = p[1], .z = p[2] };
 }
 

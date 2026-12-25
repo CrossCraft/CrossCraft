@@ -22,6 +22,11 @@ pub const WorldConfig = struct {
     save_format: world.SaveFormat = world.default_format,
     size: world_dims.WorldSize = .normal,
     height: world_dims.WorldHeight = .normal,
+    max_load_volume: usize = world_dims.max_volume,
+    max_gen_volume: usize = world_dims.max_volume,
+    /// Non-null enables LRU swap-file streaming (embedded clients); null uses
+    /// fixed in-RAM storage (standalone servers, WASM).
+    streaming_pool_pages: ?usize = null,
 
     pub fn dims(self: WorldConfig) world.WorldDims {
         return world_dims.from_presets(self.size, self.height);
@@ -133,7 +138,7 @@ pub fn snapshot_players(out: *[MaxPlayers]PlayerInfo) usize {
     return count;
 }
 
-/// Resolve a player snapshot by exact, case-sensitive name.
+/// Resolve a player snapshot by case-insensitive name.
 pub fn snapshot_player_by_name(name: []const u8, out: *PlayerInfo) bool {
     lock_roster_shared();
     defer unlock_roster_shared();
@@ -141,7 +146,7 @@ pub fn snapshot_player_by_name(name: []const u8, out: *PlayerInfo) bool {
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
         if (!client.initialized) continue;
-        if (client.name_len != name.len or !std.mem.eql(u8, client.name[0..client.name_len], name)) continue;
+        if (!std.ascii.eqlIgnoreCase(client.name[0..client.name_len], name)) continue;
         const pose = client.pose.load();
         out.* = .{
             .handle = .{ .id = @intCast(i), .generation = client.generation },
@@ -165,10 +170,10 @@ pub const TeleportError = error{ UnknownPlayer, Unauthenticated, UnsafeDestinati
 /// Feet position in block units of a valid teleport destination, checked
 /// against world bounds and non-solid feet/head cells.
 pub fn safe_destination(x: u16, y: u16, z: u16) bool {
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (x >= dims.length or y + 1 >= dims.height or z >= dims.depth) return false;
-    if (world.data.get_block(x, y, z).is_solid()) return false;
-    if (world.data.get_block(x, y + 1, z).is_solid()) return false;
+    if (world.provider.get_block(x, y, z).is_solid()) return false;
+    if (world.provider.get_block(x, y + 1, z).is_solid()) return false;
     return true;
 }
 
@@ -230,9 +235,6 @@ pub fn unlock_roster_shared() void {
     roster_lock.unlockShared(io);
 }
 
-/// True when the server is hosted inside the client process for singleplayer.
-pub var internal_use: bool = false;
-
 pub const block_change_sink: world.WorldSimulation.BlockChangeSink = .{ .emit_fn = emit_block_change };
 
 fn emit_block_change(_: ?*anyopaque, change: world.WorldSimulation.BlockChange) void {
@@ -258,13 +260,11 @@ pub fn init(
     var wcfg: WorldConfig = undefined;
     switch (config) {
         .standalone => |standalone| {
-            internal_use = false;
             wcfg = standalone.world;
             server_name = protocol.padded_string(standalone.server_name);
             server_motd = protocol.padded_string(standalone.server_motd);
         },
         .embedded => |embedded| {
-            internal_use = true;
             wcfg = embedded.world;
         },
     }
@@ -303,6 +303,15 @@ pub fn init(
     try compress_worker.init(alloc, io);
     errdefer compress_worker.deinit();
 
+    const storage_mode: world.StorageMode = if (wcfg.streaming_pool_pages) |pages|
+        .{ .streaming = .{
+            .swap_dir = save_dir,
+            .swap_name = ".world.swap",
+            .max_pool_pages = pages,
+        } }
+    else
+        .fixed;
+
     // Existing saves restore their seed and dimensions. World storage must use
     // the raw allocator because it allocates and frees during initialization.
     try world.init(
@@ -312,8 +321,11 @@ pub fn init(
         save_dir,
         save_file_name,
         wcfg.dims(),
+        wcfg.max_load_volume,
+        wcfg.max_gen_volume,
         wcfg.seed,
         wcfg.save_format,
+        storage_mode,
     );
     log.info("World geometry: {}x{}x{}", .{ wcfg.dims().length, wcfg.dims().height, wcfg.dims().depth });
 }
@@ -495,7 +507,7 @@ pub fn admit_login(
         const existing = &(players.items[i] orelse continue);
         // `name_len` is zero only before a local client sends its own login.
         // Remote admissions install the name before releasing this lock.
-        if (existing.name_len == name.len and std.mem.eql(u8, existing.name[0..existing.name_len], name.value[0..name.len])) {
+        if (std.ascii.eqlIgnoreCase(existing.name[0..existing.name_len], name.value[0..name.len])) {
             return .{ .rejected = "A player with that name is already connected!" };
         }
     }
@@ -550,7 +562,7 @@ pub fn find_client_by_name(name: []const u8) ?ClientSnapshot {
 
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
-        if (std.mem.eql(u8, client.name[0..client.name_len], name)) return .{
+        if (std.ascii.eqlIgnoreCase(client.name[0..client.name_len], name)) return .{
             .handle = .{ .id = @intCast(i), .generation = client.generation },
         };
     }
@@ -691,9 +703,21 @@ pub fn broadcast_player_positions() void {
 /// Process all pending packets from local (singleplayer) clients.
 /// Called each tick instead of running a blocking read_loop thread.
 pub fn drain_local_packets() void {
+    var local_clients: [MaxPlayers]*Client = undefined;
+    var count: usize = 0;
+
+    lock_roster_shared();
     for (0..MaxPlayers) |i| {
         const client = &(players.items[i] orelse continue);
-        if (client.local) client.drain_packets();
+        if (client.local) {
+            local_clients[count] = client;
+            count += 1;
+        }
+    }
+    unlock_roster_shared();
+
+    for (local_clients[0..count]) |client| {
+        client.drain_packets();
     }
 }
 

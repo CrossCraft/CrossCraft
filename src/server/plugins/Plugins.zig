@@ -752,7 +752,7 @@ fn has_support(feet: [3]u16) bool {
     world.lock_world_shared();
     defer world.unlock_world_shared();
 
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (feet[1] == 0) return true;
     assert(feet[1] >= 1);
     const below = world.get_block(feet[0], feet[1] - 1, feet[2]);
@@ -900,10 +900,10 @@ fn require_capability(plugin: *Plugin, capability: Manifest.Capability) bool {
 
 fn init_spawn(self: *Plugins) void {
     if (!world.active) return;
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     const record = self.load_spawn_record();
 
-    const identity_matches = std.mem.eql(u8, &record.uuid, &world.data.uuid) and
+    const identity_matches = std.mem.eql(u8, &record.uuid, &world.provider.meta_const().uuid) and
         record.length == dims.length and record.height == dims.height and record.depth == dims.depth;
     if (identity_matches) {
         const x: u16 = @intCast(Math.min(record.x, @as(u32, dims.length - 1)));
@@ -964,9 +964,9 @@ fn return_spot(self: *Plugins) Sessions.ReturnSpot {
 }
 
 fn persist_spawn(self: *Plugins, x: u16, y: u16, z: u16, yaw: u8, pitch: u8) void {
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     const record = SpawnFile{
-        .uuid = world.data.uuid,
+        .uuid = world.provider.meta_const().uuid,
         .length = dims.length,
         .height = dims.height,
         .depth = dims.depth,
@@ -2110,7 +2110,7 @@ fn api_claim(L: ?*luaz.c.lua_State) callconv(.c) c_int {
 }
 
 fn box_in_world_bounds(box: Regions.Box) bool {
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     return box.x1 < dims.length and box.y1 < dims.height and box.z1 < dims.depth;
 }
 

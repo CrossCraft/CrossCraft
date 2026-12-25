@@ -695,14 +695,14 @@ fn block_under_feet(self: *const Player) Block {
     const by_f = Math.floor(self.pos_y - 0.01);
     const bx_f = Math.floor(self.pos_x);
     const bz_f = Math.floor(self.pos_z);
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     if (by_f < 0 or by_f >= @as(f32, @floatFromInt(dims.height))) return .air;
     if (bx_f < 0 or bx_f >= @as(f32, @floatFromInt(dims.length))) return .air;
     if (bz_f < 0 or bz_f >= @as(f32, @floatFromInt(dims.depth))) return .air;
-    return World.data.get_block(
-        @intCast(@as(i32, @intFromFloat(bx_f))),
-        @intCast(@as(i32, @intFromFloat(by_f))),
-        @intCast(@as(i32, @intFromFloat(bz_f))),
+    return World.provider.get_block(
+        @intFromFloat(bx_f),
+        @intFromFloat(by_f),
+        @intFromFloat(bz_f),
     );
 }
 
@@ -735,7 +735,7 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
     }
 
     if (self.pending_block) |pb| {
-        if (!World.data.get_block(pb.x, pb.y, pb.z).is_air()) {
+        if (!World.provider.get_block(pb.x, pb.y, pb.z).is_air()) {
             self.pending_block = null;
         } else {
             const bh = pb.block.collision_height();
@@ -835,7 +835,7 @@ pub fn raycast_block(self: *const Player, range: f32) ?RaycastHit {
 
     if (in_world(bx, by, bz)) {
         if (is_selectable(@intCast(bx), @intCast(by), @intCast(bz))) {
-            const bounds = World.data.get_block(@intCast(bx), @intCast(by), @intCast(bz)).bounds();
+            const bounds = World.provider.get_block(bx, by, bz).bounds();
             if (point_in_bounds_fp(frac_x, frac_y, frac_z, bounds)) {
                 return .{
                     .x = @intCast(bx),
@@ -874,7 +874,7 @@ pub fn raycast_block(self: *const Player, range: f32) ?RaycastHit {
         if (!in_world(bx, by, bz)) continue;
         if (!is_selectable(@intCast(bx), @intCast(by), @intCast(bz))) continue;
 
-        const block = World.data.get_block(@intCast(bx), @intCast(by), @intCast(bz));
+        const block = World.provider.get_block(bx, by, bz);
         const bounds = block.bounds();
 
         if (bounds.is_full()) {
@@ -931,15 +931,11 @@ fn t_exceeds_range(dx: i32, adx: i32, dy: i32, ady: i32, dz: i32, adz: i32, rang
 }
 
 fn in_world(x: i32, y: i32, z: i32) bool {
-    const dims = World.data.dims;
-    return x >= 0 and y >= 0 and z >= 0 and
-        x < @as(i32, @intCast(dims.length)) and
-        y < @as(i32, @intCast(dims.height)) and
-        z < @as(i32, @intCast(dims.depth));
+    return World.provider.in_playable_bounds(x, y, z);
 }
 
 fn is_selectable(x: u16, y: u16, z: u16) bool {
-    return World.data.get_block(x, y, z).is_selectable();
+    return World.provider.get_block(x, y, z).is_selectable();
 }
 
 fn point_in_bounds_fp(lx: i32, ly: i32, lz: i32, b: blocks.SubvoxelBounds) bool {
@@ -1391,7 +1387,7 @@ fn do_break(self: *Player) void {
     if (!self.mouse_captured) return;
     if (self.held_renderer) |hr| hr.trigger_dig();
     const hit = self.selected orelse return;
-    const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+    const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
     if (!block_id.is_breakable()) return;
     if (!block_id.is_air()) {
         if (self.particle_sink) |ps| {
@@ -1405,7 +1401,7 @@ fn do_break(self: *Player) void {
 fn do_pick_block(self: *Player) void {
     if (!self.mouse_captured) return;
     const hit = self.selected orelse return;
-    const block = World.data.get_block(hit.x, hit.y, hit.z);
+    const block = World.provider.get_block(hit.x, hit.y, hit.z);
     if (!block.in_inventory()) return;
 
     assert(self.selected_slot < HotbarSlots);
@@ -1429,11 +1425,11 @@ fn do_place(self: *Player) void {
     assert(self.selected_slot < HotbarSlots);
     const block = self.hotbar[self.selected_slot];
     if (block.is_air()) return;
-    const target = World.data.get_block(hit.place_x, hit.place_y, hit.place_z);
+    const target = World.provider.get_block(hit.place_x, hit.place_y, hit.place_z);
     const target_replaceable = target.is_place_replaceable();
     const promotes_to_double_slab = block == .slab and
         (target == .slab or (target_replaceable and hit.place_y > 0 and
-            World.data.get_block(hit.place_x, hit.place_y - 1, hit.place_z) == .slab));
+            World.provider.get_block(hit.place_x, hit.place_y - 1, hit.place_z) == .slab));
     if (!target_replaceable and !promotes_to_double_slab) return;
     const bx0: f32 = @floatFromInt(hit.place_x);
     const by0: f32 = @floatFromInt(hit.place_y);

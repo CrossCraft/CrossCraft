@@ -10,11 +10,16 @@ const UiState = @import("../ui/UiState.zig");
 const Screen = @import("../ui/Screen.zig");
 const Colors = @import("../graphics/Color.zig");
 const Options = @import("../Options.zig");
+const AuthStore = @import("../auth/AuthStore.zig");
+const CrossCraftAuth = @import("../auth/CrossCraftAuth.zig");
 const ResourcePack = @import("../ResourcePack.zig");
 const SoundManager = @import("../SoundManager.zig");
 const ui_input = @import("../ui/input.zig");
 const MainMenu = @import("../ui/screens/MainMenu.zig");
+const ServerList = @import("../ui/screens/ServerList.zig");
 const DirectConnect = @import("../ui/screens/DirectConnect.zig");
+const Account = @import("../ui/screens/Account.zig");
+const LinkDevice = @import("../ui/screens/LinkDevice.zig");
 const TexturePacks = @import("../ui/screens/TexturePacks.zig");
 const SelectWorld = @import("../ui/screens/SelectWorld.zig");
 const CreateWorld = @import("../ui/screens/CreateWorld.zig");
@@ -24,10 +29,12 @@ const ControlsScreen = @import("../ui/screens/Controls.zig");
 const GameplayBindings = @import("../player/bindings.zig");
 const LoadState = @import("LoadState.zig");
 const Session = @import("Session.zig");
+const StateStorage = @import("StateStorage.zig");
 const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
 
+const assert = std.debug.assert;
 const caps = capabilities.ClientType(ae);
 const Core = ae.Core;
 const Util = ae.Util;
@@ -44,19 +51,146 @@ const CompressWorker = core.CompressWorker;
 
 const log = std.log.scoped(.menu);
 const default_create_world_name = "world";
+const link_poll_interval_s: f32 = 4.0;
+const link_poll_rate_limit_s: f32 = 10.0;
+const server_list_timeout_s: f32 = 10.0;
+const link_start_timeout_s: f32 = 12.0;
+const link_poll_timeout_s: f32 = 8.0;
 
 const embedded_pack: []const u8 =
     if (build_options.embed_pack) @embedFile("default_pack") else &.{};
 
-var menu_state: @This() = undefined;
-var menu_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    menu_state_inst = menu_state.state();
-    engine.transition(&menu_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
-pub const ScreenId = enum { main, direct_connect, texture_packs, select_world, create_world, options, controls };
+pub const ScreenId = enum { main, server_list, direct_connect, account, link_device, texture_packs, select_world, create_world, options, controls };
+
+const MpNetState = enum { unowned, owned, releasing };
+
+const LinkTask = struct {
+    const Op = enum { start, poll };
+    const Phase = enum { idle, running, closing };
+    const Result = union(enum) {
+        code: CrossCraftAuth.LinkCode,
+        linked: CrossCraftAuth.Username,
+        pending,
+        expired,
+        rate_limited,
+        busy,
+        failed,
+    };
+
+    io: std.Io = undefined,
+    executor: ?*ae.Jobs.Executor = null,
+    job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    cancel: CrossCraftAuth.CancelToken = .{},
+    pk: AuthStore.Ed25519.PublicKey = undefined,
+    op: Op = .start,
+    phase: Phase = .idle,
+    result: Result = .failed,
+
+    fn join(self: *LinkTask) void {
+        if (self.executor) |executor| {
+            if (self.phase != .idle and !self.job.is_done()) self.cancel.cancel(self.io);
+            executor.deinit();
+            self.executor = null;
+        }
+        self.phase = .idle;
+        self.result = .failed;
+    }
+
+    fn run(context: *anyopaque) !void {
+        const self: *LinkTask = @ptrCast(@alignCast(context));
+        self.result = .failed;
+        var do_poll = self.op == .poll;
+        if (!do_poll) {
+            const start_res = CrossCraftAuth.link_start(
+                self.io,
+                CrossCraftAuth.default_endpoint,
+                self.pk,
+                &self.cancel,
+            ) catch |err| {
+                switch (err) {
+                    error.Canceled => {},
+                    else => log.warn("device link start failed: {}", .{err}),
+                }
+                return;
+            };
+            switch (start_res) {
+                .code => |code| self.result = .{ .code = code },
+                .already_linked => do_poll = true,
+                .rate_limited => self.result = .rate_limited,
+                .busy => self.result = .busy,
+            }
+        }
+        if (do_poll) {
+            const poll_res = CrossCraftAuth.link_poll(
+                self.io,
+                CrossCraftAuth.default_endpoint,
+                self.pk,
+                &self.cancel,
+            ) catch |err| {
+                switch (err) {
+                    error.Canceled => {},
+                    else => log.warn("device link poll failed: {}", .{err}),
+                }
+                return;
+            };
+            self.result = switch (poll_res) {
+                .pending => if (self.op == .poll) .pending else .failed,
+                .linked => |name| .{ .linked = name },
+                .expired => if (self.op == .poll) .expired else .failed,
+                .rate_limited => .rate_limited,
+            };
+        }
+    }
+};
+
+// Embedded in static StateStorage so the job context stays pinned until deinit joins.
+const ServerListTask = struct {
+    allocator: std.mem.Allocator = undefined,
+    io: std.Io = undefined,
+    executor: ?*ae.Jobs.Executor = null,
+    job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    cancel: CrossCraftAuth.CancelToken = .{},
+    entries: [ServerList.max_servers]ServerList.Entry = undefined,
+    count: u8 = 0,
+
+    fn join(self: *ServerListTask) void {
+        if (self.executor) |executor| {
+            if (!self.job.is_done()) self.cancel.cancel(self.io);
+            executor.deinit();
+            self.executor = null;
+        }
+    }
+
+    fn run_fetch(context: *anyopaque) !void {
+        const self: *ServerListTask = @ptrCast(@alignCast(context));
+        const body_buf = self.allocator.alloc(u8, CrossCraftAuth.list_response_max_bytes) catch |err| {
+            log.warn("server list buffer alloc failed: {}", .{err});
+            return err;
+        };
+        defer self.allocator.free(body_buf);
+
+        const n = CrossCraftAuth.fetch_server_list(
+            self.io,
+            CrossCraftAuth.default_endpoint,
+            body_buf,
+            &self.entries,
+            &self.cancel,
+        ) catch |err| {
+            switch (err) {
+                error.Canceled => {},
+                else => log.warn("server list fetch failed: {}", .{err}),
+            }
+            return err;
+        };
+        assert(n <= self.entries.len);
+        self.count = @intCast(n);
+    }
+};
 
 batcher: SpriteBatcher,
 font_batcher: FontBatcher,
@@ -66,13 +200,32 @@ time: f32,
 active_screen: ScreenId,
 
 main_ui_state: UiState,
+sl_ui_state: UiState,
 dc_ui_state: UiState,
+acct_ui_state: UiState,
+link_ui_state: UiState,
 options_ui_state: UiState,
 controls_ui_state: UiState,
 tp_ui_state: UiState,
 sw_ui_state: UiState,
 cw_ui_state: UiState,
 ui_repeat: ui_input.Repeat,
+
+sl_entry_count: u8,
+sl_status: ServerList.Status,
+sl_task: ServerListTask,
+sl_task_elapsed: f32,
+sl_task_timed_out: bool,
+mp_net: MpNetState,
+
+auth_fingerprint: ?[AuthStore.fingerprint_len]u8,
+acct_confirm_unlink: bool,
+acct_save_failed: bool,
+link_status: LinkDevice.Status,
+link_code: CrossCraftAuth.LinkCode,
+link_poll_timer: f32,
+link_task: LinkTask,
+link_task_elapsed: f32,
 
 dc_ip: [DirectConnect.IpMax]u8,
 dc_ip_len: u8,
@@ -141,6 +294,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     Options.load(engine.io, engine.dirs.data);
     Options.save(engine.io, engine.dirs.data);
+    AuthStore.load_current(engine.io, engine.dirs.data);
     engine.set_vsync(Options.current.vsync);
 
     const default_pack_dir = if (caps.resources.default_pack_in_data_dir or build_options.embed_pack)
@@ -162,12 +316,29 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.time = 0;
     self.ui_repeat = .{};
     self.main_ui_state = .{};
+    self.sl_ui_state = .{};
     self.dc_ui_state = .{};
+    self.acct_ui_state = .{};
+    self.link_ui_state = .{};
     self.options_ui_state = .{};
     self.controls_ui_state = .{};
     self.tp_ui_state = .{};
     self.sw_ui_state = .{};
     self.cw_ui_state = .{};
+    self.sl_entry_count = 0;
+    self.sl_status = .loading;
+    self.sl_task = .{};
+    self.sl_task_elapsed = 0;
+    self.sl_task_timed_out = false;
+    self.mp_net = .unowned;
+    self.auth_fingerprint = null;
+    self.acct_confirm_unlink = false;
+    self.acct_save_failed = false;
+    self.link_status = .starting;
+    self.link_code = .{};
+    self.link_poll_timer = 0;
+    self.link_task = .{};
+    self.link_task_elapsed = 0;
     self.dc_ip_len = 0;
     self.dc_name_len = 0;
     self.options_rd_view = @floatFromInt(Options.capped_render_distance());
@@ -260,13 +431,13 @@ fn migrate_legacy_world_dat(alloc: std.mem.Allocator, io: std.Io, data_dir: std.
         return;
     };
 
-    const data = alloc.create(World.WorldData) catch |err| {
+    const data = alloc.create(World.WorldProvider) catch |err| {
         log.warn("legacy save migration: failed to allocate world data object: {}", .{err});
         return;
     };
     defer alloc.destroy(data);
 
-    data.init_in_place(alloc, legacy_dims, 0) catch |err| {
+    data.init_fixed_in_place(alloc, legacy_dims, 0) catch |err| {
         log.warn("legacy save migration: failed to allocate world data: {}", .{err});
         return;
     };
@@ -289,26 +460,27 @@ fn migrate_legacy_world_dat(alloc: std.mem.Allocator, io: std.Io, data_dir: std.
 // Legacy world.dat files predate configurable dimensions.
 const legacy_dims = core.world_dims.default;
 
-fn load_legacy_world_dat(io: std.Io, data_dir: std.Io.Dir, data: *World.WorldData) bool {
+fn load_legacy_world_dat(io: std.Io, data_dir: std.Io.Dir, data: *World.WorldProvider) bool {
     const file = data_dir.openFile(io, Server.legacy_save_file_name, .{}) catch return false;
     defer file.close(io);
 
     var read_buf: [32768]u8 = undefined;
     var reader = file.reader(io, &read_buf);
     const load_format: World.SaveFormat = .{ .classic_dat = .{} };
-    const outcome = load_format.load_world(data.backing_allocator, data.dims, data.blocks, &reader.interface) catch |err| {
+    const outcome = load_format.load_world(data.allocator(), data, &reader.interface) catch |err| {
         log.warn("legacy save migration: failed to load {s}: {}", .{ Server.legacy_save_file_name, err });
         return false;
     };
 
-    data.seed = outcome.seed;
-    data.tick_count = outcome.tick_count;
+    const meta = data.meta();
+    meta.seed = outcome.seed;
+    meta.tick_count = outcome.tick_count;
     if (outcome.name_len > 0) {
-        data.name = outcome.name;
-        data.name_len = outcome.name_len;
+        meta.name = outcome.name;
+        meta.name_len = outcome.name_len;
     }
-    data.uuid = outcome.uuid;
-    data.time_created = outcome.time_created;
+    meta.uuid = outcome.uuid;
+    meta.time_created = outcome.time_created;
     return true;
 }
 
@@ -317,7 +489,7 @@ fn write_converted_legacy_save(
     io: std.Io,
     saves_dir: std.Io.Dir,
     dest_name: []const u8,
-    data: *World.WorldData,
+    data: *World.WorldProvider,
 ) bool {
     if (comptime !caps.saves.legacy_migration) {
         log.warn("legacy save migration unavailable on wasm", .{});
@@ -386,12 +558,21 @@ fn file_exists(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
 fn deinit(ctx: *anyopaque, engine: *Engine) void {
     var self = Util.ctx_to_self(@This(), ctx);
     if (!self.inited) return;
+    self.sl_task.join();
+    self.link_task.join();
+    if (self.mp_net != .unowned) {
+        caps.networking.release();
+        self.mp_net = .unowned;
+    }
     ControlsScreen.cancel_capture(&engine.input, controls_ctx(self));
     self.splash_mesh.deinit(self.render_alloc);
     if (self.prepared_ui) |*prepared| prepared.deinit();
     self.prepared_ui = null;
     self.main_ui_state.deinit();
+    self.sl_ui_state.deinit();
     self.dc_ui_state.deinit();
+    self.acct_ui_state.deinit();
+    self.link_ui_state.deinit();
     self.options_ui_state.deinit();
     self.controls_ui_state.deinit();
     self.tp_ui_state.deinit();
@@ -413,7 +594,10 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
 
     switch (self.active_screen) {
         .main => try update_main(self, engine, &in),
+        .server_list => try update_server_list(self, engine, &in),
         .direct_connect => try update_direct_connect(self, engine, &in),
+        .account => update_account(self, engine, &in),
+        .link_device => update_link_device(self, engine, &in),
         .texture_packs => try update_texture_packs(self, engine, &in),
         .select_world => try update_select_world(self, engine, &in),
         .create_world => try update_create_world(self, engine, &in),
@@ -421,6 +605,161 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         .controls => try update_controls(self, engine, &in),
     }
     if (!self.inited) return;
+
+    if (self.sl_task.executor != null and !self.sl_task.job.is_done()) {
+        self.sl_task_elapsed += dt;
+        if (self.sl_task_elapsed >= server_list_timeout_s and !self.sl_task.cancel.is_canceled()) {
+            log.warn("server list fetch timed out after {d:.1}s; canceling", .{self.sl_task_elapsed});
+            self.sl_task_timed_out = true;
+            self.sl_task.cancel.cancel(engine.io);
+        }
+    }
+    if (self.sl_task.executor != null and self.sl_task.job.is_done()) {
+        const timed_out = self.sl_task_timed_out;
+        self.sl_task_elapsed = 0;
+        self.sl_task_timed_out = false;
+        self.sl_task.join();
+        if (self.mp_net == .releasing) {
+            self.sl_entry_count = 0;
+            self.release_mp_net_if_idle();
+        } else if (self.sl_task.job.result()) {
+            assert(self.sl_task.count <= self.sl_task.entries.len);
+            self.sl_entry_count = self.sl_task.count;
+            self.sl_status = .ready;
+        } else |err| switch (err) {
+            error.Canceled => if (self.sl_task.cancel.is_canceled() and !timed_out) {
+                self.start_server_list_fetch(engine);
+            } else {
+                self.sl_entry_count = 0;
+                self.sl_status = .failed;
+            },
+            error.RateLimited => {
+                self.sl_entry_count = 0;
+                self.sl_status = .rate_limited;
+            },
+            else => {
+                self.sl_entry_count = 0;
+                self.sl_status = .failed;
+            },
+        }
+    }
+    if (self.link_task.phase == .running and !self.link_task.job.is_done()) {
+        self.link_task_elapsed += dt;
+        const limit_s: f32 = if (self.link_task.op == .start) link_start_timeout_s else link_poll_timeout_s;
+        if (self.link_task_elapsed >= limit_s and !self.link_task.cancel.is_canceled()) {
+            log.warn("device link {s} timed out after {d:.1}s; canceling", .{ @tagName(self.link_task.op), self.link_task_elapsed });
+            self.link_task.cancel.cancel(engine.io);
+        }
+    }
+    if (self.link_task.phase != .idle and self.link_task.job.is_done()) {
+        assert(self.link_task.executor != null);
+        const closing = self.link_task.phase == .closing;
+        const completed_op = self.link_task.op;
+        const completed_result = self.link_task.result;
+        // Join immediately so console workers do not sit in a high-priority futex poll loop between retries.
+        self.link_task.join();
+        self.link_task_elapsed = 0;
+        if (closing or self.active_screen != .link_device) {
+            self.release_mp_net_if_idle();
+        } else {
+            switch (completed_result) {
+                .code => |code| {
+                    assert(completed_op == .start);
+                    self.link_code = code;
+                    self.link_status = .waiting;
+                    self.link_poll_timer = link_poll_interval_s;
+                },
+                .pending => {
+                    assert(completed_op == .poll);
+                    self.link_status = .waiting;
+                    self.link_poll_timer = link_poll_interval_s;
+                },
+                .linked => |name| {
+                    if (AuthStore.current.mark_crosscraft_linked(engine.io, engine.dirs.data, name.slice())) {
+                        enter_account(self);
+                    } else |err| {
+                        log.warn("failed to persist linked CrossCraft account: {}", .{err});
+                        self.fail_link(.save_failed);
+                    }
+                },
+                .expired => self.fail_link(.expired),
+                .busy => self.fail_link(.busy),
+                .rate_limited => if (completed_op == .poll) {
+                    self.link_status = .poll_rate_limited;
+                    self.link_poll_timer = link_poll_rate_limit_s;
+                } else self.fail_link(.rate_limited),
+                .failed => if (completed_op == .poll) {
+                    self.link_status = .poll_retrying;
+                    self.link_poll_timer = link_poll_interval_s;
+                } else self.fail_link(.failed),
+            }
+        }
+    }
+    if (comptime caps.networking.multiplayer) {
+        if (self.active_screen == .link_device and self.link_task.phase == .idle) {
+            const next_op: ?LinkTask.Op = switch (self.link_status) {
+                .starting => .start,
+                .waiting, .poll_retrying, .poll_rate_limited => blk: {
+                    self.link_poll_timer -= dt;
+                    break :blk if (self.link_poll_timer <= 0) .poll else null;
+                },
+                else => null,
+            };
+            if (next_op) |op| {
+                assert(self.mp_net == .owned);
+                assert(self.link_task.executor == null);
+                var ready = true;
+                if (op == .start) {
+                    if (AuthStore.current.ensure_public_key(engine.io, engine.dirs.data)) |pk| {
+                        self.link_task.pk = pk;
+                        self.auth_fingerprint = AuthStore.fingerprint(pk);
+                    } else |err| {
+                        log.warn("failed to ensure device keypair: {}", .{err});
+                        self.auth_fingerprint = null;
+                        self.fail_link(.key_failed);
+                        ready = false;
+                    }
+                }
+                if (ready) {
+                    const started = blk: {
+                        self.link_task.executor = ae.Jobs.Executor.init(engine.allocator(.user), engine.io, .{
+                            .capacity = 1,
+                            .thread = .{
+                                .name = "mp_link",
+                                .stack_size = 64 * 1024,
+                                .priority = .normal,
+                            },
+                        }) catch |err| {
+                            log.warn("link executor init failed: {}", .{err});
+                            break :blk false;
+                        };
+                        self.link_task.io = engine.io;
+                        self.link_task.op = op;
+                        self.link_task.cancel = .{};
+                        self.link_task.result = .failed;
+                        self.link_task.job = .{ .context = &self.link_task, .run = LinkTask.run };
+                        self.link_task.phase = .running;
+                        self.link_task_elapsed = 0;
+                        self.link_task.executor.?.submit(&self.link_task.job) catch |err| {
+                            log.warn("link job submit failed: {}", .{err});
+                            self.link_task.phase = .idle;
+                            self.link_task.join();
+                            break :blk false;
+                        };
+                        break :blk true;
+                    };
+                    if (!started) {
+                        if (op == .poll) {
+                            self.link_status = .poll_retrying;
+                            self.link_poll_timer = link_poll_interval_s;
+                        } else {
+                            self.fail_link(.failed);
+                        }
+                    }
+                }
+            }
+        }
+    }
     try prepare_batches(self, engine);
 }
 
@@ -445,6 +784,12 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
             _ = MainMenu.run(&ui, main_menu_options());
             ui.end();
         },
+        .server_list => {
+            assert(self.sl_task.executor == null or self.sl_entry_count == 0);
+            var ui = self.begin_ui(&list, &self.sl_ui_state, &none, 0);
+            _ = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status, AuthStore.current.crosscraft_username());
+            ui.end();
+        },
         .direct_connect => {
             var ui = self.begin_ui(&list, &self.dc_ui_state, &none, 0);
             var dc: DirectConnect.Ctx = .{
@@ -452,8 +797,28 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .ip_len = &self.dc_ip_len,
                 .name = &self.dc_name,
                 .name_len = &self.dc_name_len,
+                .name_placeholder = AuthStore.current.crosscraft_username() orelse "Player",
             };
             _ = DirectConnect.run(&ui, &dc);
+            ui.end();
+        },
+        .account => {
+            var ui = self.begin_ui(&list, &self.acct_ui_state, &none, 0);
+            _ = Account.run(&ui, .{
+                .username = AuthStore.current.crosscraft_username(),
+                .fingerprint = if (self.auth_fingerprint) |*fp| fp else null,
+                .confirm_unlink = self.acct_confirm_unlink,
+                .save_failed = self.acct_save_failed,
+            });
+            ui.end();
+        },
+        .link_device => {
+            var ui = self.begin_ui(&list, &self.link_ui_state, &none, 0);
+            _ = LinkDevice.run(&ui, .{
+                .status = self.link_status,
+                .code = self.link_code.slice(),
+                .fingerprint = if (self.auth_fingerprint) |*fp| fp else "",
+            });
             ui.end();
         },
         .texture_packs => {
@@ -475,6 +840,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .seed_len = &self.cw_seed_len,
                 .size = &self.cw_size,
                 .height = &self.cw_height,
+                .max_world_volume = game_config.current().max_world_volume,
                 .create_enabled = self.cw_create_enabled,
             };
             _ = CreateWorld.run(&ui, &cw);
@@ -510,10 +876,89 @@ fn update_main(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !vo
     switch (action) {
         .none => {},
         .singleplayer => enter_select_world(self, engine),
-        .multiplayer => enter_direct_connect(self),
+        .multiplayer => if (comptime caps.networking.multiplayer) {
+            if (!caps.networking.prepare()) return;
+            self.mp_net = .owned;
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+            if (self.sl_task.executor == null) self.start_server_list_fetch(engine);
+        },
         .texture_packs => enter_texture_packs(self, engine),
         .options => enter_options(self),
     }
+}
+
+fn update_server_list(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
+    assert(self.sl_task.executor == null or self.sl_entry_count == 0);
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.sl_ui_state, in, 0);
+    const result = ServerList.run(&ui, self.sl_task.entries[0..self.sl_entry_count], self.sl_status, AuthStore.current.crosscraft_username());
+    ui.end();
+    switch (result) {
+        .none => {},
+        .direct_connect => enter_direct_connect(self),
+        .account => enter_account(self),
+        .refresh => self.start_server_list_fetch(engine),
+        .back => {
+            assert(self.link_task.executor == null or self.link_task.phase == .closing);
+            // Defer network teardown until any in-flight HTTP sockets close cleanly.
+            if (self.sl_task.executor != null) self.sl_task.cancel.cancel(engine.io);
+            if (self.mp_net != .unowned) self.mp_net = .releasing;
+            self.release_mp_net_if_idle();
+            enter_main(self);
+        },
+        .select => |row| {
+            if (row >= self.sl_entry_count) return;
+            assert(self.mp_net == .owned);
+            const entry = &self.sl_task.entries[row];
+            Session.set_server(entry.address());
+            if (AuthStore.current.crosscraft_username()) |name| {
+                Session.set_username(name);
+            } else if (self.dc_name_len > 0) {
+                Session.set_username(self.dc_name[0..self.dc_name_len]);
+            } else {
+                Session.set_username("Player");
+            }
+            self.mp_net = .unowned;
+            Session.mode = .multiplayer;
+            LoadState.transition_here(engine);
+        },
+    }
+}
+
+fn start_server_list_fetch(self: *@This(), engine: *Engine) void {
+    if (comptime !caps.networking.multiplayer) return;
+    assert(self.mp_net == .owned);
+    if (self.sl_task.executor != null) return;
+    self.sl_entry_count = 0;
+    self.sl_status = .loading;
+    self.sl_task_elapsed = 0;
+    self.sl_task_timed_out = false;
+
+    const alloc = engine.allocator(.user);
+    self.sl_task.allocator = alloc;
+    self.sl_task.io = engine.io;
+    self.sl_task.count = 0;
+    self.sl_task.cancel = .{};
+    self.sl_task.job = .{ .context = &self.sl_task, .run = ServerListTask.run_fetch };
+    self.sl_task.executor = ae.Jobs.Executor.init(alloc, engine.io, .{
+        .capacity = 1,
+        .thread = .{
+            .name = "mp_list",
+            .stack_size = 64 * 1024,
+            .priority = .normal,
+        },
+    }) catch |err| {
+        log.warn("server list executor init failed: {}", .{err});
+        self.sl_status = .failed;
+        return;
+    };
+    self.sl_task.executor.?.submit(&self.sl_task.job) catch |err| {
+        log.warn("server list submit failed: {}", .{err});
+        self.sl_task.join();
+        self.sl_status = .failed;
+        return;
+    };
 }
 
 fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
@@ -524,27 +969,112 @@ fn update_direct_connect(self: *@This(), engine: *Engine, in: *const ui_input.Ui
         .ip_len = &self.dc_ip_len,
         .name = &self.dc_name,
         .name_len = &self.dc_name_len,
+        .name_placeholder = AuthStore.current.crosscraft_username() orelse "Player",
     };
     const action = DirectConnect.run(&ui, &dc);
     ui.end();
     switch (action) {
         .none => {},
-        .join => try dc_join(self, engine),
-        .back => enter_main(self),
+        .join => {
+            assert(self.mp_net == .owned);
+            Session.set_server(self.dc_ip[0..self.dc_ip_len]);
+            if (self.dc_name_len > 0) {
+                Session.set_username(self.dc_name[0..self.dc_name_len]);
+            } else {
+                Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
+            }
+            self.mp_net = .unowned;
+            Session.mode = .multiplayer;
+            LoadState.transition_here(engine);
+        },
+        .back => {
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+        },
     }
 }
 
-fn dc_join(self: *@This(), engine: *Engine) !void {
-    Session.set_server(self.dc_ip[0..self.dc_ip_len]);
-    if (self.dc_name_len > 0) {
-        Session.set_username(self.dc_name[0..self.dc_name_len]);
-    } else {
-        Session.set_username("Player");
+fn update_account(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.acct_ui_state, in, 0);
+    const action = Account.run(&ui, .{
+        .username = AuthStore.current.crosscraft_username(),
+        .fingerprint = if (self.auth_fingerprint) |*fp| fp else null,
+        .confirm_unlink = self.acct_confirm_unlink,
+        .save_failed = self.acct_save_failed,
+    });
+    ui.end();
+    switch (action) {
+        .none => {},
+        .link => {
+            self.active_screen = .link_device;
+            self.link_status = .starting;
+            self.link_code = .{};
+            self.link_poll_timer = 0;
+            self.link_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .unlink => {
+            if (!self.acct_confirm_unlink) {
+                self.acct_confirm_unlink = true;
+                return;
+            }
+            self.acct_confirm_unlink = false;
+            self.acct_save_failed = false;
+            AuthStore.current.clear_crosscraft_link(engine.io, engine.dirs.data) catch |err| {
+                log.warn("failed to persist cleared CrossCraft account: {}", .{err});
+                self.acct_save_failed = true;
+            };
+            self.auth_fingerprint = null;
+            self.acct_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .back => {
+            self.acct_confirm_unlink = false;
+            self.active_screen = .server_list;
+            self.sl_ui_state.open(ui_input.seed_focus_on_open());
+        },
     }
-    const net_ready = caps.networking.prepare();
-    if (!net_ready) return;
-    Session.mode = .multiplayer;
-    LoadState.transition_here(engine);
+}
+
+fn update_link_device(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    var list: UiDrawList = .{};
+    var ui = self.begin_ui(&list, &self.link_ui_state, in, 0);
+    const action = LinkDevice.run(&ui, .{
+        .status = self.link_status,
+        .code = self.link_code.slice(),
+        .fingerprint = if (self.auth_fingerprint) |*fp| fp else "",
+    });
+    ui.end();
+    switch (action) {
+        .none => {},
+        .retry => {
+            self.link_status = .starting;
+            self.link_code = .{};
+            self.link_poll_timer = 0;
+            self.link_ui_state.open(ui_input.seed_focus_on_open());
+        },
+        .back => {
+            if (self.link_task.phase != .idle and !self.link_task.job.is_done()) {
+                self.link_task.cancel.cancel(engine.io);
+                self.link_task.phase = .closing;
+            } else {
+                self.link_task.join();
+            }
+            enter_account(self);
+        },
+    }
+}
+
+fn fail_link(self: *@This(), status: LinkDevice.Status) void {
+    self.link_task.join();
+    self.link_status = status;
+    self.link_ui_state.open(ui_input.seed_focus_on_open());
+}
+
+fn release_mp_net_if_idle(self: *@This()) void {
+    if (self.mp_net == .releasing and self.sl_task.executor == null and self.link_task.executor == null) {
+        caps.networking.release();
+        self.mp_net = .unowned;
+    }
 }
 
 fn update_texture_packs(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
@@ -585,6 +1115,7 @@ fn update_create_world(self: *@This(), engine: *Engine, in: *const ui_input.UiIn
         .seed_len = &self.cw_seed_len,
         .size = &self.cw_size,
         .height = &self.cw_height,
+        .max_world_volume = game_config.current().max_world_volume,
         .create_enabled = self.cw_create_enabled,
     };
     const action = CreateWorld.run(&ui, &cw);
@@ -711,6 +1242,22 @@ fn enter_direct_connect(self: *@This()) void {
     self.dc_ui_state.open(ui_input.seed_focus_on_open());
 }
 
+fn enter_account(self: *@This()) void {
+    self.auth_fingerprint = null;
+    self.acct_confirm_unlink = false;
+    self.acct_save_failed = false;
+    if (AuthStore.current.has_crosscraft_account()) {
+        var kp_opt = AuthStore.current.keypair() catch null;
+        if (kp_opt) |*kp| {
+            defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+
+            self.auth_fingerprint = AuthStore.fingerprint(kp.public_key);
+        }
+    }
+    self.active_screen = .account;
+    self.acct_ui_state.open(ui_input.seed_focus_on_open());
+}
+
 fn enter_texture_packs(self: *@This(), engine: *Engine) void {
     const default_pack_dir = if (caps.resources.default_pack_in_data_dir) engine.dirs.data else engine.dirs.resources;
     self.tp_entry_count = TexturePacks.scan(engine.io, default_pack_dir, engine.dirs.data, &self.tp_entries);
@@ -823,7 +1370,7 @@ fn begin_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *const ui
 
 fn draw_corner_labels(self: *@This()) void {
     self.font_batcher.add_text(&.{
-        .str = "CrossCraft Classic v1.2-pre1",
+        .str = "CrossCraft Classic v1.2.0",
         .pos_x = 2,
         .pos_y = 2,
         .color = Colors.gray_fg,

@@ -59,6 +59,8 @@ const ae_input = ae.Core.input;
 const log = std.log.scoped(.game);
 
 const caps = capabilities.ClientType(ae);
+const pspsdk = if (caps.networking.local_ip_method == .psp_apctl) @import("pspsdk") else void;
+const zitrus = if (caps.networking.local_ip_method == .n3ds_soc_host_id) @import("zitrus") else void;
 
 const selection_depth_nudge: f32 = 1.0 / 320.0;
 const MpReadStackSize = 512 * 1024;
@@ -67,12 +69,12 @@ const PauseScreen = enum { main, options, controls, dump_world };
 
 fake_conn: FakeConn,
 conn: ClientConn,
+lan: core.TcpServer,
 // Owns the multiplayer TCP read side and clears mp_connected on exit.
 mp_read_thread: ?Util.Thread,
 compressor_started: bool,
 world: WorldRenderer,
 player: Player,
-ui_batcher: SpriteBatcher,
 font_batcher: FontBatcher,
 iso_blocks: IsoBlockDrawer,
 hud_prepared: ?UiDrawList.Prepared = null,
@@ -108,7 +110,6 @@ dump_world_name: [DumpWorldScreen.NameMax]u8,
 dump_world_name_len: u8,
 pause_ui_repeat: ui_input.Repeat,
 pause_batcher: SpriteBatcher,
-pause_font_batcher: FontBatcher,
 inited: bool,
 
 fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
@@ -117,6 +118,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
     const gameplay_set = try bindings.init(&engine.input);
@@ -138,7 +140,9 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             ) orelse return error.ServerFull;
 
             self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer);
-            try self.conn.join(Session.username());
+            self.conn.apply_block_changes = false;
+
+            try self.conn.join(Session.username(), "");
 
             Server.drain_local_packets();
             self.conn.drain_packets();
@@ -164,7 +168,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                     .name = "mp_read",
                     .stack_size = MpReadStackSize,
                     .priority = .normal,
-                    .allocator = engine.allocator(.user),
+                    .allocator = if (caps.networking.thread_uses_pool_allocator) engine.allocator(.user) else null,
                 },
                 ClientConn.read_loop,
                 .{ &self.conn, &Session.mp_connected },
@@ -172,7 +176,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         },
     }
 
-    game_config.apply_runtime_budgets(engine);
+    game_config.apply_runtime_budgets(engine, false);
 
     const player_writer: *std.Io.Writer = switch (Session.mode) {
         .singleplayer => &self.fake_conn.client_writer,
@@ -190,7 +194,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         // Handshake has not landed yet. Fall back to the world center at
         // eye-level-ish rather than a fixed position, so tiny worlds do not
         // start on their edge; the spawn packet corrects this on arrival.
-        const dims = World.data.dims;
+        const dims = World.provider.dims();
         try self.player.init(
             @as(f32, @floatFromInt(dims.length / 2)),
             @as(f32, @floatFromInt(dims.height - 20)),
@@ -206,6 +210,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
 
     try self.world.init_in_place(
+        engine,
         render_alloc,
         engine.io,
         ResourcePack.get_tex(.terrain),
@@ -219,8 +224,6 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.conn.world_renderer = &self.world;
 
     self.player.particle_sink = &self.world.particles;
-
-    self.ui_batcher = try SpriteBatcher.init(render_alloc);
 
     self.font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
 
@@ -253,9 +256,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.report_timer = 0;
     self.hud_hidden = false;
 
-    // Separate batchers guarantee the pause overlay flushes after gameplay UI.
+    // Separate batcher guarantees the pause dim overlay flushes after gameplay UI.
     self.pause_batcher = try SpriteBatcher.init(render_alloc);
-    self.pause_font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
     self.paused = false;
     self.pause_screen = .main;
     self.pause_ui_repeat = .{};
@@ -314,16 +316,26 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
 
     // Join the reader before freeing its world and UI recipients.
     switch (Session.mode) {
-        .singleplayer => self.fake_conn.connected = false,
+        .singleplayer => {
+            if (comptime caps.networking.multiplayer) {
+                if (self.lan.active) {
+                    self.lan.stop("Host closed the world");
+                    caps.networking.release();
+                }
+            }
+            self.fake_conn.connected = false;
+        },
         .multiplayer => {
             Session.mp_connected.store(false, .release);
-            if (Session.mp_stream) |*s| {
-                s.close(engine.io);
-                Session.mp_stream = null;
-            }
+            // Shutdown unblocks mp_read_thread; close only after join so the reader cannot hit EBADF.
+            if (Session.mp_stream) |*s| s.shutdown(engine.io, .both) catch {};
             if (self.mp_read_thread) |t| {
                 t.join();
                 self.mp_read_thread = null;
+            }
+            if (Session.mp_stream) |*s| {
+                s.close(engine.io);
+                Session.mp_stream = null;
             }
             // PSP reconnects fail unless the networking stack is reinitialized.
             caps.networking.release();
@@ -344,10 +356,8 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.pause_controls_ui_state.deinit();
     self.pause_dump_ui_state.deinit();
     self.iso_blocks.deinit();
-    self.pause_font_batcher.deinit();
     self.pause_batcher.deinit();
     self.font_batcher.deinit();
-    self.ui_batcher.deinit();
     self.world.deinit();
 
     // Keep compression alive until the final singleplayer save completes.
@@ -369,6 +379,9 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
         Server.tick();
+        if (comptime caps.networking.multiplayer) {
+            self.lan.tick();
+        }
         try self.ensure_sp_compressor_started(engine);
     }
     ResourcePack.tick_animations();
@@ -435,14 +448,15 @@ fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
 
 fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !bool {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
-    const action = PauseMenu.run(&ui, Session.mode == .singleplayer);
+    var ui = begin_game_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
+    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
     ui.end();
 
     switch (action) {
         .none => {},
         .back => close_pause(self, engine),
         .options => enter_pause_options(self),
+        .toggle_lan => toggle_lan(self, engine),
         .save => save_pause_world(),
         .dump_world => enter_pause_dump_world(self),
         .quit => {
@@ -463,7 +477,7 @@ fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInpu
 
 fn update_pause_options(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_options_ui_state, in, OptionsScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_options_ui_state, in, OptionsScreen.LayerBase);
     const action = OptionsScreen.run(&ui, &Options.current, &self.pause_options_rd_view, .{});
     ui.end();
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
@@ -480,7 +494,7 @@ fn update_pause_options(self: *@This(), engine: *Engine, in: *const ui_input.UiI
 
 fn update_pause_controls(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !void {
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_controls_ui_state, in, OptionsScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_controls_ui_state, in, OptionsScreen.LayerBase);
     const result = ControlsScreen.run(&ui, &Options.current, pause_controls_ctx(self));
     ui.end();
     if (result.changed) apply_control_options(engine);
@@ -529,7 +543,7 @@ fn update_pause_dump_world(self: *@This(), in: *const ui_input.UiInput) !void {
     };
 
     var list: UiDrawList = .{};
-    var ui = begin_pause_ui(self, &list, &self.pause_dump_ui_state, in, DumpWorldScreen.LayerBase);
+    var ui = begin_game_ui(self, &list, &self.pause_dump_ui_state, in, DumpWorldScreen.LayerBase);
     var dump_ctx: DumpWorldScreen.Ctx = .{
         .name = &self.dump_world_name,
         .name_len = &self.dump_world_name_len,
@@ -589,6 +603,83 @@ fn try_dump_world(self: *@This()) bool {
     };
     log.info("world dump queued: {s}", .{result.path});
     return true;
+}
+
+fn toggle_lan(self: *@This(), engine: *Engine) void {
+    if (comptime !caps.networking.multiplayer) return;
+    assert(Session.mode == .singleplayer);
+
+    if (self.lan.active) {
+        self.lan.stop("LAN world closed");
+        caps.networking.release();
+        game_config.apply_runtime_budgets(engine, false);
+        self.chat.receive("&eLAN server closed");
+        close_pause(self, engine);
+        return;
+    }
+
+    self.ensure_sp_compressor_started(engine) catch |err| {
+        log.err("Failed to start compressor for LAN: {}", .{err});
+        self.chat.receive("&cFailed to open to LAN");
+        return;
+    };
+    if (!caps.networking.prepare()) {
+        self.chat.receive("&cFailed to initialize network");
+        return;
+    }
+
+    game_config.apply_runtime_budgets(engine, true);
+    const meta = World.provider.meta_const();
+    const world_name = if (meta.name_len > 0) meta.name[0..meta.name_len] else "CrossCraft LAN";
+    Server.server_name = proto.padded_string(world_name);
+    Server.server_motd = proto.padded_string("LAN World");
+
+    const profile = game_config.current();
+    const max_remote: usize = profile.lan_max_remote_players;
+    const max_pending: usize = profile.lan_max_pending_logins;
+    self.lan.start(engine.allocator(.user), engine.io, .{
+        .port = Session.DefaultPort,
+        .max_active = max_remote,
+        .max_pending = max_pending,
+        .max_connections_per_ip = max_remote + max_pending,
+        .login_timeout_ms = 10_000,
+        .out_queue_bytes = profile.lan_out_queue_bytes,
+    }, .{
+        .configure_stream = caps.networking.configure_stream,
+    }) catch |err| {
+        log.err("Failed to open LAN on port {d}: {}", .{ Session.DefaultPort, err });
+        game_config.apply_runtime_budgets(engine, false);
+        caps.networking.release();
+        self.chat.receive("&cFailed to open to LAN");
+        return;
+    };
+
+    const local_ip: ?[4]u8 = switch (comptime caps.networking.local_ip_method) {
+        .native => caps.networking.local_ipv4(engine.io),
+        .psp_apctl => blk: {
+            var ip_buf: [16]u8 = undefined;
+            const ip_str = pspsdk.extra.net.getLocalIp(&ip_buf) orelse break :blk null;
+            const parsed = std.Io.net.Ip4Address.parse(ip_str, 0) catch break :blk null;
+            break :blk if (parsed.bytes[0] != 0 and parsed.bytes[0] != 127) parsed.bytes else null;
+        },
+        .n3ds_soc_host_id => blk: {
+            const soc = zitrus.horizon.Io.global.storage.net.soc;
+            if (soc.session == zitrus.horizon.Session.Client.none) break :blk null;
+            const bytes = soc.sendGetHostId() catch break :blk null;
+            break :blk if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+        },
+        .none => null,
+    };
+
+    var msg_buf: [64]u8 = undefined;
+    const msg = if (local_ip) |ip|
+        std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on {d}.{d}.{d}.{d}:{d}", .{
+            ip[0], ip[1], ip[2], ip[3], Session.DefaultPort,
+        }) catch "&eLocal game hosted on LAN"
+    else
+        std.fmt.bufPrint(&msg_buf, "&eLocal game hosted on port {d}", .{Session.DefaultPort}) catch "&eLocal game hosted on LAN";
+    self.chat.receive(msg);
+    close_pause(self, engine);
 }
 
 fn save_pause_world() void {
@@ -689,19 +780,6 @@ fn begin_game_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *con
     });
 }
 
-fn begin_pause_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *const ui_input.UiInput, layer_base: u8) Ui {
-    return Ui.begin(.{
-        .draw = list,
-        .state = ui_state,
-        .input = in,
-        .fonts = &self.pause_font_batcher,
-        .gui_tex = ResourcePack.get_tex(.gui),
-        .glyphs_tex = ResourcePack.get_tex(.glyphs),
-        .screen = Screen.logical_rect(),
-        .layer_base = layer_base,
-    });
-}
-
 fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
 
@@ -717,7 +795,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             if (self.social_mode) {
                 self.social_mode = false;
                 self.chat.close_overlay(&engine.input, &self.player);
-            } else if (Session.mode == .multiplayer and !self.inventory_open) {
+            } else if ((Session.mode == .multiplayer or self.lan.active) and !self.inventory_open) {
                 self.social_mode = true;
                 self.chat.open_overlay_social(&engine.input, &self.player);
             }
@@ -810,7 +888,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         // Classic); the masked ActionSet zeroes input.
         self.player.update(&engine.input, dt);
         if (self.player.selected) |hit| {
-            const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+            const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) try self.selection.update(block_id.bounds());
         }
     }
@@ -879,7 +957,7 @@ fn player_in_shadow(player: *const Player) bool {
     const fx = Math.floor(player.pos_x);
     const fy = Math.floor(eye_y);
     const fz = Math.floor(player.pos_z);
-    const dims = World.data.dims;
+    const dims = World.provider.dims();
     if (fx < 0.0 or fx >= @as(f32, @floatFromInt(dims.length))) return false;
     if (fy < 0.0 or fy >= @as(f32, @floatFromInt(dims.height))) return false;
     if (fz < 0.0 or fz >= @as(f32, @floatFromInt(dims.depth))) return false;
@@ -898,11 +976,11 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         if (self.pause_prepared) |*prepared| prepared.deinit();
         self.pause_prepared = null;
     }
-    self.ui_batcher.clear();
     self.font_batcher.clear();
     self.iso_blocks.begin();
 
     var hud_list: UiDrawList = .{};
+    hud_list.bind_font(&self.font_batcher);
 
     if (!self.hud_hidden) {
         hud_list.add_text(&.{
@@ -934,7 +1012,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         try inv_list.prepare_into(&self.inventory_prepared, &self.font_batcher, &self.iso_blocks);
     }
 
-    const show_playerlist = Session.mode == .multiplayer and !self.inventory_open and
+    const show_playerlist = (Session.mode == .multiplayer or self.lan.active) and !self.inventory_open and
         (self.social_mode or (self.player.playerlist_held and !self.chat.open));
     if (show_playerlist) {
         self.player_list.draw_into(&hud_list, Session.username());
@@ -972,12 +1050,10 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     }
 
     try hud_list.prepare_into(&self.hud_prepared, &self.font_batcher, &self.iso_blocks);
-    try self.ui_batcher.update();
     self.iso_blocks.update();
     try self.font_batcher.update();
 
     self.pause_batcher.clear();
-    self.pause_font_batcher.clear();
     if (!self.paused) return;
 
     draw_pause_dim(self);
@@ -985,24 +1061,24 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     switch (self.pause_screen) {
         .main => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
-            _ = PauseMenu.run(&ui, Session.mode == .singleplayer);
+            var ui = begin_game_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
+            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .options => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_options_ui_state, &none, OptionsScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_options_ui_state, &none, OptionsScreen.LayerBase);
             _ = OptionsScreen.run(&ui, &Options.current, &self.pause_options_rd_view, .{});
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .controls => {
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_controls_ui_state, &none, OptionsScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_controls_ui_state, &none, OptionsScreen.LayerBase);
             _ = ControlsScreen.run(&ui, &Options.current, pause_controls_ctx(self));
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
         .dump_world => {
             var path_buf: [World.DumpName.PathMax]u8 = undefined;
@@ -1012,7 +1088,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
                 break :blk true;
             };
             var list: UiDrawList = .{};
-            var ui = begin_pause_ui(self, &list, &self.pause_dump_ui_state, &none, DumpWorldScreen.LayerBase);
+            var ui = begin_game_ui(self, &list, &self.pause_dump_ui_state, &none, DumpWorldScreen.LayerBase);
             var dump_ctx: DumpWorldScreen.Ctx = .{
                 .name = &self.dump_world_name,
                 .name_len = &self.dump_world_name_len,
@@ -1020,11 +1096,10 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
             };
             _ = DumpWorldScreen.run(&ui, &dump_ctx);
             ui.end();
-            try list.prepare_into(&self.pause_prepared, &self.pause_font_batcher, null);
+            try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
     }
     try self.pause_batcher.update();
-    try self.pause_font_batcher.update();
 }
 
 fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) anyerror!void {
@@ -1052,7 +1127,7 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     // Pull the block-bounds outline toward the camera to avoid coplanar z-fighting.
     if (self.player.selected) |hit| blk: {
-        const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+        const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
         if (block_id.is_air()) break :blk;
         const bounds = block_id.bounds();
         Rendering.set_state(&world);
@@ -1088,7 +1163,6 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     // UI layers stack in draw order: sprite, block-icon, then text. Without depth testing they need no depth clear between them.
     const hud: Rendering.RenderState = .{ .depth_test = false };
-    self.ui_batcher.draw(&hud);
     self.iso_blocks.draw(&hud);
     self.font_batcher.draw(&hud);
     if (self.inventory_prepared) |*prepared| prepared.draw(&hud);
@@ -1096,7 +1170,6 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
 
     if (self.paused) {
         self.pause_batcher.draw(&hud);
-        self.pause_font_batcher.draw(&hud);
         if (self.pause_prepared) |*prepared| prepared.draw(&hud);
     }
 }
@@ -1139,7 +1212,7 @@ fn draw_hud_prompts(self: *@This(), list: *UiDrawList) void {
         buf[n] = Prompts.inventory();
         n += 1;
         if (self.player.selected) |hit| {
-            const block_id = World.data.get_block(hit.x, hit.y, hit.z);
+            const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) {
                 if (hit.has_place) {
                     buf[n] = Prompts.place();

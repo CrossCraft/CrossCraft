@@ -1,9 +1,6 @@
 const std = @import("std");
-const b = @import("../blocks.zig");
 const WorldDims = @import("../world_dims.zig").WorldDims;
-const WorldData = @import("WorldData.zig");
-
-const Block = b.Block;
+const WorldProvider = @import("WorldProvider.zig").WorldProvider;
 
 const classic_dat_mod = @import("formats/classic_dat.zig");
 const classic_cw_mod = @import("formats/classic_cw.zig");
@@ -15,7 +12,7 @@ pub const SaveContext = struct {
     dims: WorldDims,
     seed: u64,
     tick_count: u64,
-    world: *WorldData,
+    world: *WorldProvider,
     io: std.Io,
     name: []const u8,
     uuid: [16]u8,
@@ -99,16 +96,15 @@ pub const SaveFormat = union(enum) {
         }
     }
 
-    /// Formats must validate their dimensions before writing into `blocks`.
+    /// Formats must validate their dimensions before importing into `world`.
     pub fn load_world(
         self: SaveFormat,
         scratch: std.mem.Allocator,
-        dims: WorldDims,
-        blocks: []Block,
+        world: *WorldProvider,
         reader: *std.Io.Reader,
     ) !LoadOutcome {
         return switch (self) {
-            inline else => |arm| try arm.load_world(scratch, dims, blocks, reader),
+            inline else => |arm| try arm.load_world(scratch, world, reader),
         };
     }
 };

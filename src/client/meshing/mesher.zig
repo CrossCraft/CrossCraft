@@ -35,8 +35,8 @@ fn face_sunlit(snap: *const Snapshot, bx: u32, by: u32, bz: u32, face: Face) boo
 
 fn cell_sunlit(snap: *const Snapshot, bx: u32, by: u32, bz: u32) bool {
     assert(bx < BufZ and by < BufY and bz < BufZ);
-    const wy: i32 = @as(i32, @intCast(snap.sy * SectionH + by)) - 1;
-    if (wy < 0) return true;
+    const wy: i32 = snap.sy * @as(i32, SectionH) + @as(i32, @intCast(by)) - 1;
+    if (wy < snap.min_y) return true;
     return wy + 1 >= snap.light[bz][bx];
 }
 
@@ -68,70 +68,37 @@ pub const SectionCounts = struct {
 };
 
 /// Everything a section build reads, captured once so the remaining build steps run without the world lock and can span frames.
-/// A streaming world can fill it from a page plus its neighbors' borders.
 pub const Snapshot = struct {
-    /// Padded [y][z][x]: the section and a one-block border. Cells outside the world hold air; packing classifies them by position.
+    /// Padded [y][z][x]: the section and a one-block border supplied by WorldProvider.
     blocks: [BufY][BufZ][BufZ]Block,
-    /// Light height (y + 1 of the top light blocker) of each padded column [z][x]; 0 outside the world, which reads as sunlit.
+    /// Light height (y + 1 of the top light blocker) of each padded column [z][x].
     light: [BufZ][BufZ]u8,
-    cx: u32,
-    sy: u32,
-    cz: u32,
-    world_length: u32,
-    world_height: u32,
-    world_depth: u32,
+    cx: i32,
+    sy: i32,
+    cz: i32,
+    min_y: i32,
+    max_y: i32,
     all_opaque: bool,
 };
 
 /// Capture a section for building. The caller holds the world lock.
-pub fn gather(snap: *Snapshot, cx: u32, sy: u32, cz: u32) void {
-    const dims = World.data.dims;
-    assert(cx < dims.chunks_x and sy < dims.chunks_y and cz < dims.chunks_z);
+pub fn gather(snap: *Snapshot, cx: i32, sy: i32, cz: i32) void {
+    const vb = World.provider.vertical_chunk_bounds();
+    assert(sy >= vb.min_cy and sy < vb.max_cy);
     snap.cx = cx;
     snap.sy = sy;
     snap.cz = cz;
-    snap.world_length = dims.length;
-    snap.world_height = dims.height;
-    snap.world_depth = dims.depth;
-    snap.all_opaque = World.data.is_chunk_all_opaque(cx, sy, cz);
-    const x0: i32 = @as(i32, @intCast(cx * SectionH)) - 1;
-    const z0: i32 = @as(i32, @intCast(cz * SectionH)) - 1;
-    const y0: i32 = @as(i32, @intCast(sy * SectionH)) - 1;
-    for (0..BufY) |by| {
-        const y = y0 + @as(i32, @intCast(by));
-        for (0..BufZ) |bz| {
-            const z = z0 + @as(i32, @intCast(bz));
-            const row = &snap.blocks[by][bz];
-            if (y < 0 or y >= dims.height or z < 0 or z >= dims.depth) {
-                @memset(row, .air);
-                continue;
-            }
-            // The inner 16 blocks are one contiguous chunk row.
-            row[1..17].* = World.data.get_chunk_row(@intCast(cx * SectionH), @intCast(y), @intCast(z)).*;
-            row[0] = if (x0 >= 0) World.get_block(@intCast(x0), @intCast(y), @intCast(z)) else .air;
-            row[17] = if (x0 + 17 < dims.length) World.get_block(@intCast(x0 + 17), @intCast(y), @intCast(z)) else .air;
-        }
-    }
-    for (0..BufZ) |bz| {
-        const z = z0 + @as(i32, @intCast(bz));
-        for (0..BufZ) |bx| {
-            const x = x0 + @as(i32, @intCast(bx));
-            snap.light[bz][bx] = if (x < 0 or z < 0 or x >= dims.length or z >= dims.depth)
-                0
-            else
-                World.data.light_height(@intCast(x), @intCast(z));
-        }
-    }
+    snap.min_y = vb.min_y;
+    snap.max_y = vb.max_y;
+    snap.all_opaque = World.provider.gather_section_snapshot(cx, sy, cz, &snap.blocks, &snap.light);
 }
 
 fn pack_row(snap: *const Snapshot, by: u32, bz: u32) Row {
     const Air: Row = .{ .opq = 0, .vis = 0, .flu = 0, .cross = 0, .leaf = 0, .slab = 0, .glass = 0, .solid_leaf = 0 };
     const Boundary: Row = .{ .opq = 0x3FFFF, .vis = 0, .flu = 0, .cross = 0, .leaf = 0, .slab = 0, .glass = 0, .solid_leaf = 0 };
-    const y: i32 = @as(i32, @intCast(snap.sy * SectionH + by)) - 1;
-    const z: i32 = @as(i32, @intCast(snap.cz * SectionH + bz)) - 1;
-    if (y >= snap.world_height) return Air;
-    if (z < 0 or z >= snap.world_depth) return Boundary;
-    if (y < 0) return Boundary;
+    const y: i32 = snap.sy * @as(i32, SectionH) + @as(i32, @intCast(by)) - 1;
+    if (y >= snap.max_y) return Air;
+    if (y < snap.min_y) return Boundary;
 
     var opq: u32 = 0;
     var vis: u32 = 0;
@@ -142,11 +109,6 @@ fn pack_row(snap: *const Snapshot, by: u32, bz: u32) Row {
     var glass: u32 = 0;
     const row = &snap.blocks[by][bz];
     for (0..BufZ) |i| {
-        const x: i32 = @as(i32, @intCast(snap.cx * SectionH + i)) - 1;
-        if (x < 0 or x >= snap.world_length) {
-            opq |= @as(u32, 1) << @intCast(i);
-            continue;
-        }
         classify_block(row[i], @intCast(i), &opq, &vis, &flu, &cross, &leaf, &slab, &glass);
     }
     return .{ .opq = opq, .vis = vis, .flu = flu, .cross = cross, .leaf = leaf, .slab = slab, .glass = glass, .solid_leaf = 0 };
@@ -225,16 +187,8 @@ fn pack_row_opaque(snap: *const Snapshot, by: u32, bz: u32) Row {
     var slab: u32 = 0;
     var glass: u32 = 0;
     const row = &snap.blocks[by][bz];
-    if (snap.cx == 0) {
-        opq |= 1;
-    } else {
-        classify_block(row[0], 0, &opq, &vis, &flu, &cross, &leaf, &slab, &glass);
-    }
-    if ((snap.cx + 1) * SectionH >= snap.world_length) {
-        opq |= @as(u32, 1) << 17;
-    } else {
-        classify_block(row[17], 17, &opq, &vis, &flu, &cross, &leaf, &slab, &glass);
-    }
+    classify_block(row[0], 0, &opq, &vis, &flu, &cross, &leaf, &slab, &glass);
+    classify_block(row[17], 17, &opq, &vis, &flu, &cross, &leaf, &slab, &glass);
     return .{ .opq = opq, .vis = vis, .flu = flu, .cross = cross, .leaf = leaf, .slab = slab, .glass = glass, .solid_leaf = 0 };
 }
 
@@ -284,10 +238,6 @@ const FaceMasks = struct {
     flu_count: u8,
     flu_yp_count: u8,
 };
-
-fn floor_row(sy: u32) u32 {
-    return if (sy == 0) 1 else BufY;
-}
 
 fn compute_face_masks(by: u32, bz: u32, buf: *const SectionBuf, floor_by: u32) FaceMasks {
     assert(by > 0 and by < BufY - 1);
@@ -443,11 +393,12 @@ fn counts_from_masks(f: FaceMasks) SectionCounts {
     };
 }
 
-pub fn count_section(buf: *const SectionBuf, sy: u32) SectionCounts {
+pub fn count_section(buf: *const SectionBuf, sy: i32, min_y: i32) SectionCounts {
+    const floor_by: u32 = if (sy * @as(i32, SectionH) == min_y) 1 else BufY;
     var total: SectionCounts = .{ .opaque_verts = 0, .transparent_verts = 0, .fluid_verts = 0 };
     for (1..BufY - 1) |by| {
         for (1..BufZ - 1) |bz| {
-            const f = compute_face_masks(@intCast(by), @intCast(bz), buf, floor_row(sy));
+            const f = compute_face_masks(@intCast(by), @intCast(bz), buf, floor_by);
             const row = counts_from_masks(f);
             total.opaque_verts += row.opaque_verts;
             total.transparent_verts += row.transparent_verts;
@@ -744,7 +695,7 @@ pub const BuildJob = struct {
     const rows_per_step: u32 = 64;
 
     /// Start a build; the caller holds the world lock.
-    pub fn begin(self: *BuildJob, cx: u32, sy: u32, cz: u32, near_lod: bool, ao: bool) void {
+    pub fn begin(self: *BuildJob, cx: i32, sy: i32, cz: i32, near_lod: bool, ao: bool) void {
         gather(&self.snap, cx, sy, cz);
         self.near_lod = near_lod;
         self.ao = ao;
@@ -761,7 +712,7 @@ pub const BuildJob = struct {
     /// Afterwards `counts` holds exact capacities for the output meshes.
     pub fn step_count(self: *BuildJob) void {
         assert(self.stage == .count);
-        self.counts = count_section(&self.buf, self.snap.sy);
+        self.counts = count_section(&self.buf, self.snap.sy, self.snap.min_y);
         self.stage = .connect;
     }
 
@@ -818,7 +769,8 @@ pub const BuildJob = struct {
         const bz: u32 = row_index % SectionH + 1;
         self.opaque_row_used[row_index] = false;
         const buf = &self.buf;
-        const f = compute_face_masks(by, bz, buf, floor_row(self.snap.sy));
+        const floor_by: u32 = if (self.snap.sy * @as(i32, SectionH) == self.snap.min_y) 1 else BufY;
+        const f = compute_face_masks(by, bz, buf, floor_by);
 
         const any = f.x_pos | f.x_neg | f.y_pos | f.y_neg | f.z_pos | f.z_neg |
             f.sl_xp | f.sl_xn | f.sl_yp | f.sl_yn | f.sl_zp | f.sl_zn |

@@ -2,16 +2,14 @@
 // bounded bands instead of materialising a second full-world buffer.
 
 const std = @import("std");
-const b = @import("../../blocks.zig");
 const wd = @import("../../world_dims.zig");
 
-const Block = b.Block;
 const WorldDims = wd.WorldDims;
 
 const fmt_mod = @import("../SaveFormat.zig");
 const SaveContext = fmt_mod.SaveContext;
 const LoadOutcome = fmt_mod.LoadOutcome;
-const WorldData = @import("../WorldData.zig");
+const WorldProvider = @import("../WorldProvider.zig").WorldProvider;
 const compress_worker = @import("../../compress_worker.zig");
 const nbt = @import("../../nbt/nbt.zig");
 const Math = @import("math");
@@ -42,15 +40,14 @@ pub const ClassicCw = struct {
     pub fn load_world(
         _: ClassicCw,
         scratch: std.mem.Allocator,
-        dims: WorldDims,
-        blocks: []Block,
+        world: *WorldProvider,
         reader: *std.Io.Reader,
     ) !LoadOutcome {
         const window_buf = try scratch.alloc(u8, std.compress.flate.max_window_len);
         defer scratch.free(window_buf);
 
         var decompress = std.compress.flate.Decompress.init(reader, .gzip, window_buf);
-        return try read_classic_world_compound(&decompress.reader, dims, blocks);
+        return try read_classic_world_compound(&decompress.reader, scratch, world);
     }
 
     /// Read supported dimensions before BlockArray without inflating the world.
@@ -114,9 +111,10 @@ fn named(name: []const u8, value: nbt.Nbt.Value) nbt.Nbt {
 
 fn read_classic_world_compound(
     reader: *std.Io.Reader,
-    dims: WorldDims,
-    blocks: []Block,
+    scratch: std.mem.Allocator,
+    world: *WorldProvider,
 ) !LoadOutcome {
+    const dims = world.dims();
     if (try nbt.read_tag(reader) != .compound) return error.InvalidTag;
     var name_buf: [64]u8 = undefined;
     const name = try take_string(reader, &name_buf);
@@ -143,7 +141,7 @@ fn read_classic_world_compound(
             const len = try reader.takeInt(i32, .big);
             const expected: u32 = @intCast(dims.volume());
             if (len < 0 or @as(u32, @intCast(len)) != expected) return error.UnexpectedByteArrayLength;
-            try WorldData.read_blocks_yzx_into(dims, blocks, reader);
+            try world.import_yzx(scratch, reader);
             seen_block_array = true;
         } else if (dimension_index(child_name)) |index| {
             if (t != .short) return error.InvalidTag;

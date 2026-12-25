@@ -18,3 +18,38 @@ pub fn write_replace(io: std.Io, dir: std.Io.Dir, path: []const u8, body: WriteB
     const replace = replace_file orelse return error.HostServicesUnavailable;
     return replace(io, dir, path, body);
 }
+
+pub const ThreadHandle = *anyopaque;
+
+pub const ThreadSpawner = struct {
+    spawn: *const fn (std.mem.Allocator, [:0]const u8, *const fn (*anyopaque) void, *anyopaque) anyerror!ThreadHandle,
+    join: *const fn (std.mem.Allocator, ThreadHandle) void,
+};
+
+pub var thread_spawner: ?ThreadSpawner = null;
+
+pub fn spawn_thread(
+    allocator: std.mem.Allocator,
+    name: [:0]const u8,
+    entry: *const fn (*anyopaque) void,
+    context: *anyopaque,
+) !ThreadHandle {
+    const spawner = thread_spawner orelse return error.HostServicesUnavailable;
+    return spawner.spawn(allocator, name, entry, context);
+}
+
+pub fn join_thread(allocator: std.mem.Allocator, handle: ThreadHandle) void {
+    const spawner = thread_spawner orelse unreachable;
+    spawner.join(allocator, handle);
+}
+
+pub const ReceivePollResult = union(enum) {
+    bytes: usize,
+    timeout,
+    canceled,
+    closed,
+    failed,
+};
+
+pub var receive_poll: ?*const fn (std.Io, *const std.Io.net.Stream, []u8, i64) ReceivePollResult = null;
+pub var configure_accepted_stream: ?*const fn (std.Io, std.Io.net.Stream) void = null;

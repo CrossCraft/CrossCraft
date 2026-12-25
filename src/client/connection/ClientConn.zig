@@ -25,6 +25,8 @@ correction: core.Server.Client.AtomicPlayerPose,
 correction_serial: std.atomic.Value(u32),
 consumed_serial: u32,
 quit_requested: bool,
+/// False when sharing World.provider with an embedded local server so edits already applied authoritatively are not re-applied out of order.
+apply_block_changes: bool,
 
 world_renderer: ?*WorldRenderer,
 player_list: ?*PlayerList,
@@ -39,6 +41,7 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer) v
     self.correction_serial = .init(0);
     self.consumed_serial = 0;
     self.quit_requested = false;
+    self.apply_block_changes = true;
     self.world_renderer = null;
     self.player_list = null;
     self.chat = null;
@@ -57,8 +60,8 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer) v
     };
 }
 
-pub fn join(self: *ClientConn, username: []const u8) !void {
-    try proto.send_player_id_to_server(self.writer, username);
+pub fn join(self: *ClientConn, username: []const u8, key: []const u8) !void {
+    try proto.send_player_id_to_server(self.writer, username, key);
     try self.writer.flush();
 }
 
@@ -153,29 +156,34 @@ fn on_message(ctx: *anyopaque, event: zb.Message) !void {
 fn on_block_change(ctx: *anyopaque, event: zb.SetBlockToClient) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     const wr = self.world_renderer orelse return;
-    // Singleplayer already applied this change to the shared world.
     const block: Block = @fromBackingInt(@intCast(event.block));
-    World.lock_world();
-    World.data.apply_block(event.x, event.y, event.z, block);
-    World.unlock_world();
-    const cx: u8 = @intCast(event.x >> 4);
-    const cz: u8 = @intCast(event.z >> 4);
-    const sy: u8 = @intCast(event.y >> 4);
+    if (self.apply_block_changes) {
+        World.lock_world();
+        World.provider.apply_block(event.x, event.y, event.z, block);
+        World.unlock_world();
+    }
+
+    const cx: i32 = @intCast(event.x >> 4);
+    const cz: i32 = @intCast(event.z >> 4);
+    const sy: i32 = @intCast(event.y >> 4);
     const lx: u16 = event.x & 0xF;
     const ly: u16 = event.y & 0xF;
     const lz: u16 = event.z & 0xF;
     wr.mark_block_change_dirty(cx, sy, cz, lx, ly, lz, block.is_air());
     // Sunlight changes invalidate the column down to the next opaque block.
     if (event.y > 0) {
+        World.lock_world_shared();
+        defer World.unlock_world_shared();
+
         var walk_y: u16 = event.y - 1;
         while (true) {
-            const walk_sy: u8 = @intCast(walk_y >> 4);
+            const walk_sy: i32 = @intCast(walk_y >> 4);
             wr.mark_section_dirty(cx, walk_sy, cz);
-            if (lx == 0 and cx > 0) wr.mark_section_dirty(cx - 1, walk_sy, cz);
+            if (lx == 0) wr.mark_section_dirty(cx - 1, walk_sy, cz);
             if (lx == 15) wr.mark_section_dirty(cx + 1, walk_sy, cz);
-            if (lz == 0 and cz > 0) wr.mark_section_dirty(cx, walk_sy, cz - 1);
+            if (lz == 0) wr.mark_section_dirty(cx, walk_sy, cz - 1);
             if (lz == 15) wr.mark_section_dirty(cx, walk_sy, cz + 1);
-            if (!World.data.get_block(event.x, walk_y, event.z).light_passes()) break;
+            if (!World.provider.get_block(event.x, walk_y, event.z).light_passes()) break;
             if (walk_y == 0) break;
             walk_y -= 1;
         }

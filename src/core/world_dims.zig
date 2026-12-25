@@ -14,6 +14,7 @@ pub const min_depth: u32 = 128;
 pub const max_length: u32 = 512;
 pub const max_height: u32 = 128;
 pub const max_depth: u32 = 512;
+pub const max_volume: usize = @as(usize, max_length) * max_height * max_depth;
 
 fn shift_of(v: u32) u5 {
     assert(v != 0 and @popCount(v) == 1);

@@ -12,6 +12,13 @@ pub const process = struct {
 pub const network = struct {
     /// std sockets are raw AFD handles whose timed receives are unsupported.
     pub const afd_sockets = builtin.os.tag == .windows;
+    /// pspsdk's std.Io panics on batchAwaitConcurrent (used by receiveTimeout).
+    pub const psp_select_sockets = builtin.os.tag == .psp;
+    /// zitrus's receiveTimeout uses a broken Poll layout and netReceiveOne hits
+    /// unreachable on TCP sockets; accepted sockets also stay blocking on soc:u.
+    pub const n3ds_soc_sockets = builtin.os.tag == .@"3ds";
+    /// Switch's newlib_io inherits Io.failing.batchAwaitConcurrent (unreachable).
+    pub const switch_poll_sockets = builtin.os.tag == .@"switch";
 };
 
 /// Evaluated for the build host when imported by the resource pack tool.
@@ -23,6 +30,13 @@ const MB: u32 = 1024 * 1024;
 const KB: u32 = 1024;
 const NINTENDO_3DS_TOTAL_MEMORY_MB: u32 = 32;
 const WEB_TOTAL_MEMORY_MB: u32 = 192;
+
+pub const LocalIpMethod = enum {
+    native,
+    psp_apctl,
+    n3ds_soc_host_id,
+    none,
+};
 
 pub const HardwareClass = enum {
     desktop,
@@ -36,7 +50,12 @@ pub const MemoryProfile = struct {
     hardware: HardwareClass,
     total_memory_mb: u32,
     chunk_radius: u32,
+    chunk_pool_pages: u32,
     lod_near_radius_blocks: u32,
+    max_world_volume: u32,
+    lan_max_remote_players: u8,
+    lan_max_pending_logins: u8,
+    lan_out_queue_bytes: u32,
 
     init_render: u32,
     init_audio: u32,
@@ -51,7 +70,12 @@ const desktop_profile: MemoryProfile = .{
     .hardware = .desktop,
     .total_memory_mb = 512,
     .chunk_radius = 16,
+    .chunk_pool_pages = 2048,
     .lod_near_radius_blocks = 96,
+    .max_world_volume = 32 * MB,
+    .lan_max_remote_players = 15,
+    .lan_max_pending_logins = 4,
+    .lan_out_queue_bytes = 256 * KB,
     .init_render = 8 * MB,
     .init_audio = 2 * MB,
     .init_user = 74 * MB,
@@ -64,7 +88,12 @@ const web_profile: MemoryProfile = .{
     .hardware = .desktop,
     .total_memory_mb = WEB_TOTAL_MEMORY_MB,
     .chunk_radius = 8,
+    .chunk_pool_pages = 1024,
     .lod_near_radius_blocks = 96,
+    .max_world_volume = 32 * MB,
+    .lan_max_remote_players = 0,
+    .lan_max_pending_logins = 0,
+    .lan_out_queue_bytes = 0,
     .init_audio = desktop_profile.init_audio,
     .init_user = desktop_profile.init_user,
     // Comptime arithmetic rejects pools larger than the total.
@@ -86,39 +115,54 @@ const psp_phat_profile: MemoryProfile = .{
     .hardware = .psp_phat,
     .total_memory_mb = 18,
     .chunk_radius = 4,
+    .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 0, // Always opaque leaves
+    .max_world_volume = 8 * MB,
+    .lan_max_remote_players = 3,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 2 * MB,
     .init_audio = 1 * MB,
-    .init_user = 13 * MB,
-    .rt_render = 13 * MB + 512 * KB,
+    .init_user = 15 * MB,
+    .rt_render = 16 * MB,
     .rt_audio = 0,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB,
 };
 
 const psp_slim_profile: MemoryProfile = .{
     .hardware = .psp_slim,
     .total_memory_mb = 36,
     .chunk_radius = 6,
+    .chunk_pool_pages = 384,
     .lod_near_radius_blocks = 28,
+    .max_world_volume = 16 * MB,
+    .lan_max_remote_players = 7,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
-    .init_user = 14 * MB,
-    .rt_render = 29 * MB + 768 * KB,
+    .init_user = 30 * MB,
+    .rt_render = 33 * MB + 512 * KB,
     .rt_audio = 0 * KB,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB + 512 * KB,
 };
 
 const old_3ds_profile: MemoryProfile = .{
     .hardware = .old_3ds,
     .total_memory_mb = NINTENDO_3DS_TOTAL_MEMORY_MB,
     .chunk_radius = 4,
+    .chunk_pool_pages = 256,
     .lod_near_radius_blocks = 28,
+    .max_world_volume = 16 * MB,
+    .lan_max_remote_players = 7,
+    .lan_max_pending_logins = 2,
+    .lan_out_queue_bytes = 64 * KB,
     .init_render = 4 * MB,
     .init_audio = 2 * MB,
-    .init_user = 14 * MB,
-    .rt_render = 26 * MB,
+    .init_user = 26 * MB,
+    .rt_render = 29 * MB + 512 * KB,
     .rt_audio = 512 * KB,
-    .rt_user = 5 * MB + 512 * KB,
+    .rt_user = 2 * MB,
 };
 
 const new_3ds_profile: MemoryProfile = blk: {
@@ -126,6 +170,25 @@ const new_3ds_profile: MemoryProfile = blk: {
     profile.hardware = .new_3ds;
     break :blk profile;
 };
+
+comptime {
+    for ([_]MemoryProfile{
+        desktop_profile,
+        web_profile,
+        nintendo_switch_profile,
+        psp_phat_profile,
+        psp_slim_profile,
+        old_3ds_profile,
+        new_3ds_profile,
+    }) |profile| {
+        if (@as(u64, profile.init_render) + profile.init_audio + profile.init_user > @as(u64, profile.total_memory_mb) * MB)
+            @compileError("init pools exceed total_memory_mb");
+        if (profile.max_world_volume > 32 * MB)
+            @compileError("max_world_volume exceeds representable world limit");
+        if (profile.lan_max_remote_players > 0 and profile.lan_out_queue_bytes < 4 * KB)
+            @compileError("lan_out_queue_bytes too small for world chunks");
+    }
+}
 
 /// Instantiate with the client's engine module; SDK paths remain lazy so
 /// std-only consumers and builds for other targets do not need console SDKs.
@@ -239,6 +302,8 @@ pub fn ClientType(comptime ae: type) type {
         pub const memory = struct {
             pub const outlives_main = ae.platform == .wasm;
             pub const separate_worldgen_scratch = ae.platform == .wasm;
+            /// Browser builds keep virtual FS in RAM, so fixed storage avoids doubling world memory.
+            pub const stream_world = ae.platform != .wasm;
             // Capacity must cover every runtime model supported by the binary.
             pub const max_chunk_radius: u32 = switch (ae.platform) {
                 .psp => psp_slim_profile.chunk_radius,
@@ -267,6 +332,28 @@ pub fn ClientType(comptime ae: type) type {
 
         pub const networking = struct {
             pub const multiplayer = ae.platform != .wasm;
+            pub const thread_uses_pool_allocator = ae.platform == .psp or ae.platform == .nintendo_switch;
+            /// Console Io backends lack cancellable connect (std.Io.Select) and timed net_receive.
+            pub const connect_timeout = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
+            pub const timed_receive = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
+            /// Console Io backends spawn heavy or racy threads for io.async; their DNS
+            /// lookups fit in a 64-entry queue without a concurrent drainer.
+            pub const async_dns_lookup = switch (ae.platform) {
+                .linux, .macos, .windows => true,
+                else => false,
+            };
+            pub const local_ip_method: LocalIpMethod = switch (ae.platform) {
+                .linux, .macos, .windows, .nintendo_switch => .native,
+                .psp => .psp_apctl,
+                .nintendo_3ds => .n3ds_soc_host_id,
+                else => .none,
+            };
 
             var session: ?ae.Network.Session = null;
             var connect_priority: ?ae.Util.PriorityScope = null;
@@ -302,6 +389,56 @@ pub fn ClientType(comptime ae: type) type {
                     return;
                 };
                 connect_priority = null;
+            }
+
+            pub fn local_ipv4(io: std.Io) ?[4]u8 {
+                switch (ae.platform) {
+                    .linux, .macos, .nintendo_switch => {
+                        const target: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 80 } };
+                        const stream = target.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return null;
+                        defer stream.close(io);
+
+                        const bytes = switch (stream.socket.address) {
+                            .ip4 => |ip4| ip4.bytes,
+                            .ip6 => return null,
+                        };
+                        return if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+                    },
+                    .windows => {
+                        // std.Io.Threaded returns the pre-connect 0.0.0.0 bind address on Windows AFD sockets.
+                        const ws2_32 = std.os.windows.ws2_32;
+                        const api = struct {
+                            extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) callconv(.winapi) c_int;
+                            extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
+                            extern "ws2_32" fn socket(af: c_int, sock_type: c_int, protocol: c_int) callconv(.winapi) usize;
+                            extern "ws2_32" fn connect(s: usize, name: *const ws2_32.sockaddr.in, namelen: c_int) callconv(.winapi) c_int;
+                            extern "ws2_32" fn getsockname(s: usize, name: *ws2_32.sockaddr.in, namelen: *c_int) callconv(.winapi) c_int;
+                            extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+                        };
+                        var wsa_data: [512]u8 align(8) = undefined;
+                        if (api.WSAStartup(0x0202, &wsa_data) != 0) return null;
+                        defer _ = api.WSACleanup();
+
+                        const sock = api.socket(ws2_32.AF.INET, ws2_32.SOCK.DGRAM, ws2_32.IPPROTO.UDP);
+                        if (sock == std.math.maxInt(usize)) return null;
+                        defer _ = api.closesocket(sock);
+
+                        const target: ws2_32.sockaddr.in = .{
+                            .port = std.mem.nativeToBig(u16, 80),
+                            .addr = @bitCast([4]u8{ 1, 1, 1, 1 }),
+                        };
+                        if (api.connect(sock, &target, @sizeOf(ws2_32.sockaddr.in)) != 0) return null;
+
+                        var local: ws2_32.sockaddr.in = undefined;
+                        var local_len: c_int = @sizeOf(ws2_32.sockaddr.in);
+                        if (api.getsockname(sock, &local, &local_len) != 0) return null;
+                        if (local.family != ws2_32.AF.INET) return null;
+
+                        const bytes: [4]u8 = @bitCast(local.addr);
+                        return if (bytes[0] != 0 and bytes[0] != 127) bytes else null;
+                    },
+                    else => return null,
+                }
             }
         };
     };

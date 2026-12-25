@@ -19,9 +19,9 @@ trans_data: BatchMeshData,
 trans: BatchMesh,
 fluid_data: BatchMeshData,
 fluid: BatchMesh,
-cx: u32,
-sy: u32,
-cz: u32,
+cx: i32,
+sy: i32,
+cz: i32,
 near_lod: bool,
 ao_enabled: bool,
 /// Face pairs joined through non-opaque cells, for cave culling. Unbuilt sections stay fully connected so culling never hides them.
@@ -39,14 +39,21 @@ const ChunkMesh = @This();
 
 const fenced_desc: Rendering.mesh.Desc = .{ .retention = .fenced };
 
-pub fn init(allocator: std.mem.Allocator, cx: u32, sy: u32, cz: u32) !ChunkMesh {
+pub fn init(allocator: std.mem.Allocator, cx: i32, sy: i32, cz: i32) !ChunkMesh {
+    var opaque_mesh = try BatchMesh.init(&fenced_desc);
+    errdefer opaque_mesh.deinit();
+
+    var trans_mesh = try BatchMesh.init(&fenced_desc);
+    errdefer trans_mesh.deinit();
+
+    const fluid_mesh = try BatchMesh.init(&fenced_desc);
     return .{
-        .opaque_data = try BatchMeshData.init(allocator),
-        .@"opaque" = try BatchMesh.init(&fenced_desc),
-        .trans_data = try BatchMeshData.init(allocator),
-        .trans = try BatchMesh.init(&fenced_desc),
-        .fluid_data = try BatchMeshData.init(allocator),
-        .fluid = try BatchMesh.init(&fenced_desc),
+        .opaque_data = .{ .vertices = .empty, .indices = .empty },
+        .@"opaque" = opaque_mesh,
+        .trans_data = .{ .vertices = .empty, .indices = .empty },
+        .trans = trans_mesh,
+        .fluid_data = .{ .vertices = .empty, .indices = .empty },
+        .fluid = fluid_mesh,
         .cx = cx,
         .sy = sy,
         .cz = cz,

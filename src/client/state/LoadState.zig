@@ -9,6 +9,10 @@ const Screen = @import("../ui/Screen.zig");
 const GameState = @import("GameState.zig");
 const DisconnectState = @import("DisconnectState.zig");
 const Session = @import("Session.zig");
+const AuthStore = @import("../auth/AuthStore.zig");
+const CrossCraftAuth = @import("../auth/CrossCraftAuth.zig");
+const StateStorage = @import("StateStorage.zig");
+const game_config = @import("../config.zig");
 const TextFormat = @import("../ui/TextFormat.zig");
 const Math = @import("math");
 
@@ -30,15 +34,23 @@ const caps = capabilities.ClientType(ae);
 
 const log = std.log.scoped(.game);
 
-// Level dimensions arrive after the compressed stream, so the client must
-// buffer it whole. PSP and 3DS cannot hold the maximum level beside the world.
-const max_compressed_bytes: usize = core.world_dims.max_length *
-    core.world_dims.max_height * core.world_dims.max_depth + 64 * 1024;
+// Extra headroom above raw block volume for gzip framing when buffering the compressed level stream before LevelFinalize reveals its dimensions.
+const compressed_level_framing_bytes: usize = 64 * 1024;
+const sign_in_retry_reason = "Sign in to CrossCraft or ClassiCube and rejoin";
+const revoked_device_reason = "Device unlinked; sign in to CrossCraft again";
+const auth_unreachable_reason = "Could not reach CrossCraft Auth service";
+const auth_rate_limited_reason = "CrossCraft Auth rate limited; try again";
+const auth_inactive: u8 = std.math.maxInt(u8);
+const auth_timeout_s: f32 = 12.0;
+
+const MpPhase = enum(u8) { resolving, authenticating, handshaking, retrying };
 
 var server_ready: std.atomic.Value(bool) = .init(false);
 var session_error: ?anyerror = null;
+var mp_info_mutex: std.Io.Mutex = .init;
 var mp_server_name: [64]u8 = @splat(' ');
 var mp_server_motd: [64]u8 = @splat(' ');
+var mp_phase: std.atomic.Value(MpPhase) = .init(.resolving);
 
 var loading_set: ?ae.Core.input.ActionSetHandle = null;
 
@@ -54,6 +66,8 @@ const LoadTask = struct {
     save_location: []const u8,
     executor: ?*ae.Jobs.Executor = null,
     job: ae.Jobs.Job = .{ .context = undefined, .run = undefined },
+    auth_cancels: [2]CrossCraftAuth.CancelToken = .{ .{}, .{} },
+    active_auth_attempt: std.atomic.Value(u8) = .init(auth_inactive),
 
     fn start(self: *LoadTask, callback: *const fn (*anyopaque) anyerror!void, options: ae.Jobs.Options) !void {
         assert(self.executor == null);
@@ -65,7 +79,10 @@ const LoadTask = struct {
     }
 
     fn join(self: *LoadTask) void {
-        if (self.executor) |executor| executor.deinit();
+        if (self.executor) |executor| {
+            for (&self.auth_cancels) |*cancel| cancel.cancel(self.io);
+            executor.deinit();
+        }
         self.executor = null;
     }
 
@@ -76,7 +93,7 @@ const LoadTask = struct {
 
     fn run_connect(context: *anyopaque) !void {
         const self: *LoadTask = @ptrCast(@alignCast(context));
-        connect_task(self.allocator, self.io, self.seed, self.data_dir);
+        connect_task(self);
     }
 };
 
@@ -127,10 +144,8 @@ fn run_server_task(
     data_dir: std.Io.Dir,
     save_location: []const u8,
 ) void {
-    // The embedded server allocates the world and worldgen scratch from the
-    // user pool under the init_user budget (sized in config.zig).
-    // TODO(world-streaming): PSP & 3DS hold that budget at 12 MiB, so
-    // geometries needing more fail here with OutOfMemory.
+    // The embedded server allocates the world and worldgen scratch from the user pool under the profile's init_user budget.
+    const profile = game_config.current();
     const selected_save = if (save_location.len > 0) save_location else Server.default_save_location;
     const config: Server.GameConfig = .{
         .embedded = .{
@@ -139,6 +154,9 @@ fn run_server_task(
                 .save_location = selected_save,
                 .size = Session.singleplayer_size orelse .normal,
                 .height = Session.singleplayer_height orelse .normal,
+                .max_load_volume = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume,
+                .max_gen_volume = profile.max_world_volume,
+                .streaming_pool_pages = if (caps.memory.stream_world) profile.chunk_pool_pages else null,
             },
         },
     };
@@ -151,11 +169,11 @@ fn run_server_task(
     server_ready.store(true, .release);
 }
 
-fn connect_task(alloc: std.mem.Allocator, io: std.Io, seed: u64, data_dir: std.Io.Dir) void {
-    connect_inner(alloc, seed, io, data_dir) catch |err| {
+fn connect_task(task: *LoadTask) void {
+    connect_inner(task) catch |err| {
         log.err("multiplayer connect failed: {}", .{err});
         session_error = err;
-        cleanup_failed_multiplayer_connect(io);
+        cleanup_failed_multiplayer_connect(task.io);
     };
     server_ready.store(true, .release);
 }
@@ -169,84 +187,222 @@ fn cleanup_failed_multiplayer_connect(io: std.Io) void {
     }
 }
 
-fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.Io.Dir) !void {
+fn connect_inner(task: *LoadTask) !void {
+    const alloc = task.allocator;
+    const seed = task.seed;
+    const io = task.io;
+    const data_dir = task.data_dir;
+    mp_info_mutex.lockUncancelable(io);
     mp_server_name = @splat(' ');
     mp_server_motd = @splat(' ');
+    mp_info_mutex.unlock(io);
+    mp_phase.store(.resolving, .release);
 
     const ep = try Session.parse_server_endpoint();
     switch (ep) {
         .ip => |a| log.info("connecting to {f}", .{a}),
         .host => |h| log.info("resolving {s}:{d}", .{ h.name, h.port }),
     }
+    const resolved_addr = try Session.resolve_endpoint(ep, io);
+    var server_addr_buf: [CrossCraftAuth.max_server_addr_len]u8 = undefined;
+    const server_addr = try CrossCraftAuth.format_server_address(resolved_addr, &server_addr_buf);
+    log.info("resolved server endpoint to {s}", .{server_addr});
 
-    const stream = try Session.connect_endpoint(ep, io);
-    Session.mp_stream = stream;
-    Session.mp_reader = std.Io.net.Stream.Reader.init(stream, io, &Session.mp_read_buf);
-    Session.mp_writer = std.Io.net.Stream.Writer.init(stream, io, &Session.mp_write_buf);
-    const reader = &Session.mp_reader.interface;
-
-    // PSP: disable Nagle so per-tick packets hit the wire immediately.
-    caps.networking.configure_stream(stream);
-
-    proto.send_player_id_to_server(&Session.mp_writer.interface, Session.username()) catch |err| {
-        capture_disconnect_after_write_failed(reader);
-        return err;
-    };
-    Session.mp_writer.interface.flush() catch |err| {
-        capture_disconnect_after_write_failed(reader);
-        return err;
+    // Public crosscraft.io can never register LAN/loopback addresses; skip the
+    // query so offline LAN joins stay instant and private IPs are not leaked.
+    const skip_public_auth = std.ascii.eqlIgnoreCase(
+        CrossCraftAuth.default_endpoint.host,
+        CrossCraftAuth.default_host,
+    ) and switch (resolved_addr) {
+        .ip4 => |ip4| ip4.bytes[0] == 10 or
+            ip4.bytes[0] == 127 or
+            (ip4.bytes[0] == 172 and (ip4.bytes[1] & 0xf0) == 16) or
+            (ip4.bytes[0] == 192 and ip4.bytes[1] == 168) or
+            (ip4.bytes[0] == 169 and ip4.bytes[1] == 254),
+        .ip6 => |ip6| (std.mem.allEqual(u8, ip6.bytes[0..15], 0) and ip6.bytes[15] == 1) or
+            (ip6.bytes[0] & 0xfe) == 0xfc or
+            (ip6.bytes[0] == 0xfe and (ip6.bytes[1] & 0xc0) == 0x80),
     };
 
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(alloc);
 
+    const profile = game_config.current();
+    const max_world_volume: usize = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume;
+    const max_compressed_bytes: usize = max_world_volume + compressed_level_framing_bytes;
     var announced: ?World.WorldDims = null;
+    var verified_username_buf: [AuthStore.username_max]u8 = @splat(0);
+    var verified_username_len: u8 = 0;
 
-    done: while (true) {
-        const packet_id = try reader.peekByte();
-        const len = proto.packet_length_to_client(packet_id) catch |err| {
-            log.err("handshake got unknown packet 0x{x:0>2}: {}", .{ packet_id, err });
-            return err;
-        };
-        const buf = try reader.peek(len);
-        switch (packet_id) {
-            0x00 => {
-                @memcpy(&mp_server_name, buf[2..66]);
-                @memcpy(&mp_server_motd, buf[66..130]);
-            },
-            0x02 => {},
-            0x03 => {
-                // LevelDataChunk: [id][u16 length BE][1024 bytes data][u8 percent]
-                const length = std.mem.readInt(u16, buf[1..3], .big);
-                if (length > 1024) return error.InvalidChunkLength;
-                if (compressed.items.len + length > max_compressed_bytes) return error.LevelDataOverflow;
-                try compressed.appendSlice(alloc, buf[3 .. 3 + @as(usize, length)]);
-                const percent = buf[1027];
-                World.set_load_status(.{ .downloading = percent });
-            },
-            0x04 => {
-                // LevelFinalize: [id][x][y][z], each u16 big-endian.
-                announced = World.WorldDims.from_array(.{
-                    std.mem.readInt(u16, buf[1..3], .big),
-                    std.mem.readInt(u16, buf[3..5], .big),
-                    std.mem.readInt(u16, buf[5..7], .big),
-                }) orelse {
-                    log.err("server offers a world size this build cannot represent", .{});
-                    return error.UnsupportedServerWorldSize;
-                };
-                reader.toss(len);
-                break :done;
-            },
-            0x0E => {
-                capture_disconnect_reason(buf);
-                return error.ServerDisconnected;
-            },
-            else => log.warn("unexpected packet 0x{x:0>2} during handshake", .{packet_id}),
+    var attempt: u8 = 0;
+    connect_loop: while (true) : (attempt += 1) {
+        assert(attempt <= 1);
+        mp_info_mutex.lockUncancelable(io);
+        mp_server_name = @splat(' ');
+        mp_server_motd = @splat(' ');
+        mp_info_mutex.unlock(io);
+        compressed.clearRetainingCapacity();
+        Session.clear_disconnect_reason();
+        verified_username_len = 0;
+
+        var creds: CrossCraftAuth.JoinCredentials = .{};
+        defer creds.clear();
+
+        var join_username: []const u8 = Session.username();
+        var join_key: []const u8 = "";
+        var used_crosscraft_mppass = false;
+        var auth_fallback_reason: ?[]const u8 = null;
+
+        if (AuthStore.current.has_crosscraft_account() and !skip_public_auth) {
+            mp_phase.store(if (attempt == 0) .authenticating else .retrying, .release);
+            var kp = (try AuthStore.current.keypair()) orelse return error.MissingDeviceKey;
+            defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+
+            const auth_cancel = &task.auth_cancels[attempt];
+            task.active_auth_attempt.store(attempt, .release);
+            defer task.active_auth_attempt.store(auth_inactive, .release);
+
+            const outcome = CrossCraftAuth.request_join(io, CrossCraftAuth.default_endpoint, &kp, server_addr, auth_cancel) catch |err| blk: {
+                log.warn("CrossCraft auth join failed ({}); continuing with blank key", .{err});
+                auth_fallback_reason = auth_unreachable_reason;
+                break :blk null;
+            };
+            if (outcome) |result| switch (result) {
+                .ok => |ok_creds| {
+                    creds = ok_creds;
+                    join_username = creds.username();
+                    join_key = creds.mppass();
+                    used_crosscraft_mppass = true;
+                    Session.set_username(join_username);
+                    @memcpy(verified_username_buf[0..join_username.len], join_username);
+                    verified_username_len = @intCast(join_username.len);
+                },
+                .unknown_server => {
+                    log.info("server {s} is not listed on crosscraft.io; joining with blank key", .{server_addr});
+                },
+                .revoked => {
+                    log.warn("device key was revoked on crosscraft.io; clearing local link", .{});
+                    AuthStore.current.clear_crosscraft_link(io, data_dir) catch |err| {
+                        log.warn("failed to persist cleared auth state: {}", .{err});
+                    };
+                    Session.set_disconnect_reason(revoked_device_reason);
+                    return error.DeviceRevoked;
+                },
+                .rate_limited => {
+                    log.warn("crosscraft.io rate limited join request; continuing with blank key", .{});
+                    auth_fallback_reason = auth_rate_limited_reason;
+                },
+            };
         }
-        reader.toss(len);
+
+        mp_phase.store(.handshaking, .release);
+        const stream = try resolved_addr.connect(io, .{ .mode = .stream });
+        Session.mp_stream = stream;
+        Session.mp_reader = std.Io.net.Stream.Reader.init(stream, io, &Session.mp_read_buf);
+        Session.mp_writer = std.Io.net.Stream.Writer.init(stream, io, &Session.mp_write_buf);
+        const reader = &Session.mp_reader.interface;
+
+        // PSP: disable Nagle so per-tick packets hit the wire immediately.
+        caps.networking.configure_stream(stream);
+
+        var handshake_disconnected = false;
+        proto.send_player_id_to_server(&Session.mp_writer.interface, join_username, join_key) catch |err| {
+            capture_disconnect_after_write_failed(reader);
+            if (Session.disconnect_reason().len == 0) return err;
+            handshake_disconnected = true;
+        };
+        if (!handshake_disconnected) {
+            Session.mp_writer.interface.flush() catch |err| {
+                capture_disconnect_after_write_failed(reader);
+                if (Session.disconnect_reason().len == 0) return err;
+                handshake_disconnected = true;
+            };
+        }
+
+        if (!handshake_disconnected) {
+            while (true) {
+                const packet_id = try reader.peekByte();
+                const len = proto.packet_length_to_client(packet_id) catch |err| {
+                    log.err("handshake got unknown packet 0x{x:0>2}: {}", .{ packet_id, err });
+                    return err;
+                };
+                const buf = try reader.peek(len);
+                switch (packet_id) {
+                    0x00 => {
+                        mp_info_mutex.lockUncancelable(io);
+                        @memcpy(&mp_server_name, buf[2..66]);
+                        @memcpy(&mp_server_motd, buf[66..130]);
+                        mp_info_mutex.unlock(io);
+                    },
+                    0x02 => {},
+                    0x03 => {
+                        // LevelDataChunk: [id][u16 length BE][1024 bytes data][u8 percent]
+                        const length = std.mem.readInt(u16, buf[1..3], .big);
+                        if (length > 1024) return error.InvalidChunkLength;
+                        if (compressed.items.len + length > max_compressed_bytes) return error.LevelDataOverflow;
+                        try compressed.appendSlice(alloc, buf[3 .. 3 + @as(usize, length)]);
+                        const percent = buf[1027];
+                        World.set_load_status(.{ .downloading = percent });
+                    },
+                    0x04 => {
+                        // LevelFinalize: [id][x][y][z], each u16 big-endian.
+                        announced = World.WorldDims.from_array(.{
+                            std.mem.readInt(u16, buf[1..3], .big),
+                            std.mem.readInt(u16, buf[3..5], .big),
+                            std.mem.readInt(u16, buf[5..7], .big),
+                        }) orelse {
+                            log.err("server offers a world size this build cannot represent", .{});
+                            return error.UnsupportedServerWorldSize;
+                        };
+                        reader.toss(len);
+                        break :connect_loop;
+                    },
+                    0x0E => {
+                        capture_disconnect_reason(buf);
+                        handshake_disconnected = true;
+                        break;
+                    },
+                    else => log.warn("unexpected packet 0x{x:0>2} during handshake", .{packet_id}),
+                }
+                reader.toss(len);
+            }
+        }
+
+        assert(handshake_disconnected);
+        const reason = Session.disconnect_reason();
+        const is_sign_in_rejection = std.mem.eql(u8, reason, sign_in_retry_reason);
+        // Retry once after 1s if a CrossCraft mppass went stale across a server restart.
+        if (is_sign_in_rejection and used_crosscraft_mppass and attempt == 0) {
+            log.info("server rejected mppass during handshake; retrying once in 1s", .{});
+            cleanup_failed_multiplayer_connect(io);
+            World.set_load_status(.loading);
+            mp_phase.store(.retrying, .release);
+            try std.Io.sleep(io, .fromMilliseconds(1_000), .boot);
+            continue;
+        }
+        if (is_sign_in_rejection) {
+            if (auth_fallback_reason) |fallback| Session.set_disconnect_reason(fallback);
+        }
+        return error.ServerDisconnected;
+    }
+
+    // Persist an updated canonical username only after the game server accepted the mppass.
+    if (verified_username_len > 0) {
+        const verified_name = verified_username_buf[0..verified_username_len];
+        if (!std.mem.eql(u8, AuthStore.current.username(), verified_name)) {
+            AuthStore.current.mark_crosscraft_linked(io, data_dir, verified_name) catch |err| {
+                log.warn("failed to persist updated username: {}", .{err});
+            };
+        }
     }
 
     const dims = announced orelse return error.MissingLevelFinalize;
+    if (dims.volume() > max_world_volume) {
+        log.err("server world {d}x{d}x{d} ({d} blocks) exceeds limit of {d} blocks", .{
+            dims.length, dims.height, dims.depth, dims.volume(), max_world_volume,
+        });
+        return error.UnsupportedServerWorldSize;
+    }
 
     // The server sends gzip-compressed, Java Classic-compatible YZX data.
     var src = std.Io.Reader.fixed(compressed.items);
@@ -273,11 +429,19 @@ fn connect_inner(alloc: std.mem.Allocator, seed: u64, io: std.Io, data_dir: std.
 
     // Multiplayer never persists (owned_locally stays false), so the
     // save filename is unused; pass the convention for symmetry.
-    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format);
+    const storage_mode: World.StorageMode = if (caps.memory.stream_world)
+        .{ .streaming = .{
+            .swap_dir = data_dir,
+            .swap_name = ".mp.swap",
+            .max_pool_pages = profile.chunk_pool_pages,
+        } }
+    else
+        .fixed;
+    try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format, storage_mode);
     var world_owned_by_load = true;
     errdefer if (world_owned_by_load) World.deinit();
 
-    World.data.read_blocks_yzx(&decompress.reader) catch |err| {
+    World.provider.import_yzx(alloc, &decompress.reader) catch |err| {
         log.err("level decompress failed: {}", .{err});
         return err;
     };
@@ -312,21 +476,16 @@ fn capture_disconnect_reason(packet: []const u8) void {
 batcher: SpriteBatcher,
 font_batcher: FontBatcher,
 time: f32,
+auth_elapsed: f32,
+tracked_auth_attempt: u8,
 server_task: LoadTask,
 server_notified: bool,
 render_alloc: std.mem.Allocator,
 inited: bool,
 
-var game_state: GameState = undefined;
-var state_inst: State = undefined;
-
-// Keep the large state outside MenuState for memory-constrained targets.
-var load_state: @This() = undefined;
-var load_state_inst: State = undefined;
-
 pub fn transition_here(engine: *Engine) void {
-    load_state_inst = load_state.state();
-    engine.transition(&load_state_inst);
+    const next = StateStorage.as(@This()).state();
+    engine.transition(&next);
 }
 
 fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
@@ -349,12 +508,18 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.batcher = try SpriteBatcher.init(render_alloc);
     self.font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
     self.time = 0;
+    self.auth_elapsed = 0;
+    self.tracked_auth_attempt = auth_inactive;
     self.server_notified = false;
 
     const io = engine.io;
     const random_seed: u64 = @bitCast(@as(i64, @truncate(std.Io.Clock.Timestamp.now(io, .boot).raw.nanoseconds)));
     const singleplayer_seed = Session.singleplayer_seed_override orelse random_seed;
     server_ready.store(false, .monotonic);
+    mp_info_mutex = .init;
+    mp_server_name = @splat(' ');
+    mp_server_motd = @splat(' ');
+    mp_phase.store(.resolving, .monotonic);
     session_error = null;
     Session.clear_disconnect_reason();
     const data_dir = engine.dirs.data;
@@ -407,18 +572,36 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
             DisconnectState.transition_here(engine);
             return;
         }
-        state_inst = game_state.state();
-        engine.transition(&state_inst);
+        const next = StateStorage.as(GameState).state();
+        engine.transition(&next);
     }
 }
 
-fn update(ctx: *anyopaque, _: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
+fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
     self.time += dt;
-    try prepare_batches(self);
+    if (Session.mode == .multiplayer) {
+        const active_attempt = self.server_task.active_auth_attempt.load(.acquire);
+        if (active_attempt != auth_inactive) {
+            assert(active_attempt < self.server_task.auth_cancels.len);
+            if (self.tracked_auth_attempt != active_attempt) {
+                self.tracked_auth_attempt = active_attempt;
+                self.auth_elapsed = 0;
+            }
+            self.auth_elapsed += dt;
+            if (self.auth_elapsed >= auth_timeout_s and !self.server_task.auth_cancels[active_attempt].is_canceled()) {
+                log.warn("CrossCraft auth timed out after {d:.1}s; canceling", .{self.auth_elapsed});
+                self.server_task.auth_cancels[active_attempt].cancel(engine.io);
+            }
+        } else {
+            self.tracked_auth_attempt = auth_inactive;
+            self.auth_elapsed = 0;
+        }
+    }
+    try prepare_batches(self, engine.io);
 }
 
-fn prepare_batches(self: *@This()) !void {
+fn prepare_batches(self: *@This(), io: std.Io) !void {
     self.batcher.clear();
     Screen.add_dirt_background(&self.batcher, ResourcePack.get_tex(.dirt));
 
@@ -428,7 +611,7 @@ fn prepare_batches(self: *@This()) !void {
     const load_status = World.get_load_status();
     const progress: f32 = switch (load_status) {
         .loading => Math.min(self.time / 3.0, 1.0),
-        .generating => Math.min(self.time / 3.0, 1.0),
+        .generating => |phase| @as(f32, @floatFromInt(@backingInt(phase))) / @as(f32, @floatFromInt(std.enums.values(@TypeOf(phase)).len)),
         .downloading => |pct| @as(f32, @floatFromInt(pct)) / 100.0,
         .complete => 1.0,
     };
@@ -465,9 +648,18 @@ fn prepare_batches(self: *@This()) !void {
 
     self.font_batcher.clear();
 
+    var server_name_snapshot: [64]u8 = @splat(' ');
+    var server_motd_snapshot: [64]u8 = @splat(' ');
+    if (Session.mode == .multiplayer) {
+        mp_info_mutex.lockUncancelable(io);
+        server_name_snapshot = mp_server_name;
+        server_motd_snapshot = mp_server_motd;
+        mp_info_mutex.unlock(io);
+    }
+
     const loading: []const u8 = blk: {
         if (Session.mode == .multiplayer) {
-            const trimmed = std.mem.trimEnd(u8, &mp_server_name, " ");
+            const trimmed = std.mem.trimEnd(u8, &server_name_snapshot, " ");
             if (trimmed.len > 0) break :blk trimmed;
             break :blk "Connecting to server";
         }
@@ -491,13 +683,27 @@ fn prepare_batches(self: *@This()) !void {
 
     const status: []const u8 = blk: {
         if (Session.mode == .multiplayer) {
-            const trimmed = std.mem.trimEnd(u8, &mp_server_motd, " ");
+            const trimmed = std.mem.trimEnd(u8, &server_motd_snapshot, " ");
             if (trimmed.len > 0) break :blk trimmed;
-            break :blk "Handshaking...";
+            break :blk switch (mp_phase.load(.acquire)) {
+                .resolving => "Resolving server...",
+                .authenticating => "Authenticating...",
+                .handshaking => "Handshaking...",
+                .retrying => "Retrying login...",
+            };
         }
         break :blk switch (load_status) {
             .loading => "Loading...",
-            .generating => "Generating level...",
+            .generating => |phase| switch (phase) {
+                .raising => "Raising...",
+                .strata => "Layering...",
+                .caves => "Carving...",
+                .ores => "Placing ores...",
+                .water => "Flooding water...",
+                .lava => "Flooding lava...",
+                .surface => "Surfacing...",
+                .plants => "Planting...",
+            },
             .downloading => "Receiving chunks...",
             .complete => "Done!",
         };
@@ -571,6 +777,10 @@ test "load job joins after session readiness before releasing task context" {
         .save_location = "",
     } };
     server_ready.store(false, .monotonic);
+    mp_info_mutex = .init;
+    mp_server_name = @splat(' ');
+    mp_server_motd = @splat(' ');
+    mp_phase.store(.resolving, .monotonic);
     session_error = null;
     defer {
         server_ready.store(false, .monotonic);

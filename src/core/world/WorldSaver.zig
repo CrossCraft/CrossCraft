@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Host = @import("../host.zig");
 
-const WorldData = @import("WorldData.zig");
+const WorldProvider = @import("WorldProvider.zig").WorldProvider;
 const fmt_mod = @import("SaveFormat.zig");
 const SaveFormat = fmt_mod.SaveFormat;
 const SaveContext = fmt_mod.SaveContext;
@@ -39,7 +39,7 @@ save_override_world_name_len: u8,
 /// Requests a rewrite when the loaded and configured formats differ.
 needs_format_upgrade: bool,
 
-data_for_worker: *WorldData,
+data_for_worker: *WorldProvider,
 
 // The job state is also the single-flight gate.
 cw_job: compress_worker.Job,
@@ -69,7 +69,7 @@ pub fn deinit(self: *WorldSaver) void {
 }
 
 /// Dispatch an asynchronous, single-flight save.
-pub fn save(self: *WorldSaver, data: *WorldData) void {
+pub fn save(self: *WorldSaver, data: *WorldProvider) void {
     if (!self.owned_locally) return;
     self.dispatch_save(data, self.format, null) catch |err| switch (err) {
         error.SaveInFlight => log.warn("save already in flight; skipping", .{}),
@@ -79,7 +79,7 @@ pub fn save(self: *WorldSaver, data: *WorldData) void {
 /// Save an explicit snapshot even when the world is not locally owned.
 pub fn dump(
     self: *WorldSaver,
-    data: *WorldData,
+    data: *WorldProvider,
     save_file_name: []const u8,
     world_name: []const u8,
     format: SaveFormat,
@@ -101,7 +101,7 @@ const SaveOverride = struct {
     world_name: []const u8,
 };
 
-fn dispatch_save(self: *WorldSaver, data: *WorldData, format: SaveFormat, override: ?SaveOverride) error{SaveInFlight}!void {
+fn dispatch_save(self: *WorldSaver, data: *WorldProvider, format: SaveFormat, override: ?SaveOverride) error{SaveInFlight}!void {
     if (!self.cw_job.try_begin()) return error.SaveInFlight;
 
     self.cw_job.err = null;
@@ -156,24 +156,24 @@ fn save_worker(self: *WorldSaver) void {
         data.lock_shared(self.io);
         defer data.unlock_shared(self.io);
 
-        assert(data.name_len <= data.name.len);
-        assert(data.blocks.len == data.dims.volume());
+        const meta = data.meta_const();
+        assert(meta.name_len <= meta.name.len);
 
         const world_name = if (self.save_override_active)
             self.save_override_world_name[0..self.save_override_world_name_len]
         else
-            data.name[0..data.name_len];
+            meta.name[0..meta.name_len];
         @memcpy(world_name_buf[0..world_name.len], world_name);
         break :blk .{
-            .dims = data.dims,
-            .seed = data.seed,
-            .tick_count = data.tick_count,
+            .dims = data.dims(),
+            .seed = meta.seed,
+            .tick_count = meta.tick_count,
             .world = data,
             .io = self.io,
             .name = world_name_buf[0..world_name.len],
-            .uuid = data.uuid,
-            .spawn = data.find_spawn(self.io),
-            .time_created = data.time_created,
+            .uuid = meta.uuid,
+            .spawn = data.save_spawn(self.io),
+            .time_created = meta.time_created,
             .last_modified = last_modified_ms,
         };
     };
@@ -210,7 +210,7 @@ const SaveBody = struct {
 };
 
 /// Load a valid save, returning false when the caller should generate a world.
-pub fn try_load(self: *WorldSaver, data: *WorldData, scratch: std.mem.Allocator) bool {
+pub fn try_load(self: *WorldSaver, data: *WorldProvider, scratch: std.mem.Allocator) bool {
     const file = self.save_dir.openFile(self.io, self.save_file_name, .{}) catch {
         return false;
     };
@@ -234,21 +234,22 @@ pub fn try_load(self: *WorldSaver, data: *WorldData, scratch: std.mem.Allocator)
         break :blk sniff;
     };
 
-    const outcome = load_format.load_world(scratch, data.dims, data.blocks, &reader.interface) catch |err| {
+    const outcome = load_format.load_world(scratch, data, &reader.interface) catch |err| {
         log.err("Failed to load world from {s} as {s}: {}", .{
             self.save_file_name, @tagName(load_format), err,
         });
         return false;
     };
 
-    data.seed = outcome.seed;
-    data.tick_count = outcome.tick_count;
+    const meta = data.meta();
+    meta.seed = outcome.seed;
+    meta.tick_count = outcome.tick_count;
     if (outcome.name_len > 0) {
-        data.name = outcome.name;
-        data.name_len = outcome.name_len;
+        meta.name = outcome.name;
+        meta.name_len = outcome.name_len;
     }
-    data.uuid = outcome.uuid;
-    data.time_created = outcome.time_created;
+    meta.uuid = outcome.uuid;
+    meta.time_created = outcome.time_created;
     log.info("Loaded world from {s}", .{self.save_file_name});
 
     if (std.meta.activeTag(load_format) != std.meta.activeTag(self.format)) {

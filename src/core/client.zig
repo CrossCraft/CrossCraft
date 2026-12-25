@@ -7,6 +7,7 @@ const world = @import("world.zig");
 const proto = @import("protocol.zig");
 
 const Server = @import("server.zig");
+const Host = @import("host.zig");
 const compress_worker = @import("compress_worker.zig");
 const outbound_queue = @import("outbound_queue.zig");
 const Math = @import("math");
@@ -18,7 +19,8 @@ const Client = @This();
 /// Rounded above the 1028-byte LevelDataChunk packet.
 const packet_buf_bytes = 1100;
 pub const ip_str_len = 15;
-const drain_buf_bytes = 64 * 1024;
+const drain_buf_bytes = 4 * 1024;
+const world_send_stall_timeout_ms: i64 = 5_000;
 // Larger than any accepted client packet; invalid IDs disconnect immediately.
 const in_buf_bytes = 4096;
 
@@ -127,9 +129,9 @@ connected: *bool = undefined,
 /// console threads. Local singleplayer continues to use `connected` directly.
 transport: ?*std.atomic.Value(TransportState) = null,
 
-// Only the connection thread writes to remote sockets; local clients write directly.
 out: ?*OutboundQueue = null,
 stream: ?*std.Io.net.Stream = null,
+local_write_mutex: std.Io.Mutex = .init,
 
 name: [16:0]u8 = @splat(' '),
 name_len: u8 = 0,
@@ -153,11 +155,12 @@ buffer: [1024]u8 = undefined,
 // Queue gzip chunks without blocking the shared compressor on a slow socket.
 const ChunkSender = struct {
     interface: std.Io.Writer,
+    client: *Client,
     out: *OutboundQueue,
     raw_written: u32,
     total_raw: u32,
 
-    fn init(out: *OutboundQueue, chunk_buffer: *[1024]u8, total_raw: u32) ChunkSender {
+    fn init(client: *Client, out: *OutboundQueue, chunk_buffer: *[1024]u8, total_raw: u32) ChunkSender {
         return .{
             .interface = .{
                 .vtable = &.{
@@ -165,6 +168,7 @@ const ChunkSender = struct {
                 },
                 .buffer = chunk_buffer,
             },
+            .client = client,
             .out = out,
             .raw_written = 0,
             .total_raw = total_raw,
@@ -204,7 +208,7 @@ const ChunkSender = struct {
         var packet_writer = std.Io.Writer.fixed(&packet_buf);
         proto.send_level_chunk_to_client(&packet_writer, @intCast(filled), &chunk, cs.percent()) catch
             return error.WriteFailed;
-        cs.out.append(Server.io, packet_writer.buffered()) catch
+        cs.client.append_world_packet(cs.out, packet_writer.buffered()) catch
             return error.WriteFailed;
 
         return w.consume(filled);
@@ -273,7 +277,7 @@ pub fn start_authentication(self: *Client, registration: bool, grace_seconds: u3
     var message: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&message, "&eAuthenticate within {d}s; passwords: 8-26 characters", .{grace_seconds}) catch unreachable;
     self.send_message(self.id, text) catch {};
-    self.drain_outbound();
+    _ = self.drain_outbound();
     self.auth_deadline_ms = now_ms() + @as(i64, grace_seconds) * 1000;
 }
 
@@ -355,8 +359,36 @@ fn send_packet(self: *Client, comptime send_fn: anytype, args: anytype) !void {
             return error.QueueFull;
         };
     } else {
+        if (self.local) self.local_write_mutex.lockUncancelable(Server.io);
+        defer if (self.local) self.local_write_mutex.unlock(Server.io);
+
         try @call(.auto, send_fn, .{self.writer} ++ args);
         try self.writer.flush();
+    }
+}
+
+fn append_world_packet(self: *Client, out: *OutboundQueue, bytes: []const u8) !void {
+    assert(!self.local);
+    assert(bytes.len > 0);
+    var stall_start_ms: ?i64 = null;
+    while (true) {
+        if (!self.is_connected()) return error.WriteFailed;
+        switch (out.try_append(Server.io, bytes)) {
+            .ok => return,
+            .kicked => return error.WriteFailed,
+            .full => {
+                const now = now_ms();
+                const start = stall_start_ms orelse blk: {
+                    stall_start_ms = now;
+                    break :blk now;
+                };
+                if (now - start >= world_send_stall_timeout_ms) {
+                    self.kick_slow();
+                    return error.WriteFailed;
+                }
+                Server.io.sleep(.fromMilliseconds(2), .real) catch return error.WriteFailed;
+            },
+        }
     }
 }
 
@@ -371,8 +403,8 @@ pub fn kick_slow(self: *Client) void {
 }
 
 // Connection thread only; never hold the queue mutex across a socket write.
-fn drain_outbound(self: *Client) void {
-    const q = self.out orelse return;
+fn drain_outbound(self: *Client) bool {
+    const q = self.out orelse return false;
     var buf: [drain_buf_bytes]u8 = undefined;
     var wrote_any = false;
     while (true) {
@@ -381,14 +413,16 @@ fn drain_outbound(self: *Client) void {
         wrote_any = true;
         self.writer.writeAll(buf[0..n]) catch {
             self.mark_closed();
-            return;
+            return wrote_any;
         };
-    }
-    if (wrote_any) {
+        // Flush any buffered remainder before the next chunk so backends whose
+        // net_write sends header and payload in separate calls cannot split a partial header.
         self.writer.flush() catch {
             self.mark_closed();
+            return wrote_any;
         };
     }
+    return wrote_any;
 }
 
 pub fn send_message(self: *Client, id: i8, message: []const u8) !void {
@@ -409,6 +443,9 @@ pub fn send_disconnect(self: *Client, reason: []const u8) !void {
         }
         return;
     }
+    if (self.local) self.local_write_mutex.lockUncancelable(Server.io);
+    defer if (self.local) self.local_write_mutex.unlock(Server.io);
+
     try proto.send_disconnect_to_client(self.writer, reason);
     self.connected.* = false;
 }
@@ -441,12 +478,11 @@ fn send_world(self: *Client) !void {
     assert(self.id >= 0);
     assert(self.local or self.out != null);
     try self.send_packet(std.Io.Writer.writeByte, .{@as(u8, 0x02)});
-    self.drain_outbound();
+    _ = self.drain_outbound();
 
     if (self.local) {
-        const size = world.data.dims.to_array();
-        try proto.send_level_finalize_to_client(self.writer, size[0], size[1], size[2]);
-        try self.writer.flush();
+        const size = world.provider.dims().to_array();
+        try self.send_packet(proto.send_level_finalize_to_client, .{ size[0], size[1], size[2] });
         return;
     }
 
@@ -460,11 +496,11 @@ fn send_world(self: *Client) !void {
     // slow peer stalls only this thread, never the compressor.
     var canceled = false;
     while (!job.base.is_done()) {
-        self.drain_outbound();
+        const drained = self.drain_outbound();
         if (canceled) {
             std.atomic.spinLoopHint();
-        } else {
-            Server.io.sleep(.fromMilliseconds(50), .real) catch |err| switch (err) {
+        } else if (!drained) {
+            Server.io.sleep(.fromMilliseconds(5), .real) catch |err| switch (err) {
                 error.Canceled => {
                     // Keep the Client, connection slot, and outbound storage
                     // alive until the raw compressor thread has dropped every
@@ -475,7 +511,7 @@ fn send_world(self: *Client) !void {
             };
         }
     }
-    self.drain_outbound();
+    _ = self.drain_outbound();
     if (canceled) return error.Canceled;
     if (job.base.err) |e| return e;
 }
@@ -490,9 +526,9 @@ fn send_world_impl(self: *Client) !void {
     var chunk_buf: [1024]u8 = @splat(0);
 
     const out = self.out orelse return error.WriteFailed;
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     const volume = dims.volume();
-    var sender = ChunkSender.init(out, &chunk_buf, @intCast(volume + 4));
+    var sender = ChunkSender.init(self, out, &chunk_buf, @intCast(volume + 4));
     try compress_worker.reset(&sender.interface);
 
     // Begin journaling under the exclusive world lock so no mutation can fall
@@ -509,7 +545,7 @@ fn send_world_impl(self: *Client) !void {
     try compress_worker.compressor.writer.writeAll(&size_header);
     sender.raw_written = 4;
 
-    try world.data.write_blocks_yzx(Server.io, &compress_worker.compressor.writer);
+    try world.provider.write_blocks_yzx(Server.io, &compress_worker.compressor.writer);
     sender.raw_written = @intCast(volume + 4);
     try compress_worker.compressor.finish();
 
@@ -519,11 +555,14 @@ fn send_world_impl(self: *Client) !void {
         var packet_buf: [1028]u8 = undefined;
         var packet_writer = std.Io.Writer.fixed(&packet_buf);
         try proto.send_level_chunk_to_client(&packet_writer, @intCast(sender.interface.end), &final_chunk, sender.percent());
-        out.append(Server.io, packet_writer.buffered()) catch return error.WriteFailed;
+        try self.append_world_packet(out, packet_writer.buffered());
     }
 
     const size = dims.to_array();
-    try self.send_packet(proto.send_level_finalize_to_client, .{ size[0], size[1], size[2] });
+    var finalize_buf: [16]u8 = undefined;
+    var finalize_writer = std.Io.Writer.fixed(&finalize_buf);
+    try proto.send_level_finalize_to_client(&finalize_writer, size[0], size[1], size[2]);
+    try self.append_world_packet(out, finalize_writer.buffered());
 
     // LevelFinalize is now in the normal queue. Close the capture gap while
     // mutations are excluded, promote journaled packets behind it, then let
@@ -560,7 +599,7 @@ pub fn handshake(self: *Client) !void {
     };
     self.pose.store(.{ .x = initial_spawn.x, .y = initial_spawn.y, .z = initial_spawn.z, .yaw = 0, .pitch = 0 });
     try self.send_packet(proto.send_spawn_to_client, .{&initial_spawn});
-    self.drain_outbound();
+    _ = self.drain_outbound();
 
     // Send existing players to the new joiner before broadcasting the new joiner to others.
     {
@@ -582,13 +621,13 @@ pub fn handshake(self: *Client) !void {
                 .pitch = pose.pitch,
             };
             try self.send_packet(proto.send_spawn_to_client, .{&player_spawn});
-            self.drain_outbound();
+            _ = self.drain_outbound();
         }
     }
 
     const own_pose = self.pose.load();
     try self.send_packet(proto.send_position_to_client, .{ -1, own_pose.x, own_pose.y, own_pose.z, 0, 0 });
-    self.drain_outbound();
+    _ = self.drain_outbound();
 }
 
 fn announce_join(self: *Client) !void {
@@ -604,7 +643,7 @@ fn announce_join(self: *Client) !void {
         .pitch = pose.pitch,
     };
     Server.broadcast_spawn_player(self.id, &spawn);
-    if (!Server.internal_use) {
+    if (!self.local) {
         try self.send_message(self.id, "&eWelcome to the world!");
         var msg: Message = @splat(' ');
         _ = std.fmt.bufPrint(&msg, "&e{s} joined the game", .{self.name[0..self.name_len]}) catch unreachable;
@@ -637,7 +676,7 @@ pub fn prepare_login(self: *Client, request: LoginRequest) bool {
         // Handshaking clients reserve their name; awaiting/closing clients do not.
         const phase = player.phase.load(.acquire);
         if (player.id == self.id or phase == .awaiting_login or phase == .closing) continue;
-        if (player.name_len == name.len and std.mem.eql(u8, player.name[0..player.name_len], name.value[0..name.len])) {
+        if (std.ascii.eqlIgnoreCase(player.name[0..player.name_len], name.value[0..name.len])) {
             self.reject_protocol("A player with that name is already connected!");
             return false;
         }
@@ -670,7 +709,7 @@ pub fn finish_login(self: *Client) !void {
             join(.{ .id = @intCast(self.id), .generation = self.generation }, self.name[0..self.name_len]);
         }
     }
-    self.drain_outbound();
+    _ = self.drain_outbound();
 }
 
 fn handle_player(ctx: *anyopaque, event: zb.PlayerIDToServer) !void {
@@ -767,7 +806,7 @@ fn handle_set_block(ctx: *anyopaque, event: zb.SetBlockToServer) !void {
     const self = ctx_to_client(ctx);
     if (!require_active(self)) return;
 
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (event.x >= dims.length or event.y >= dims.height or event.z >= dims.depth)
         return;
 
@@ -775,7 +814,7 @@ fn handle_set_block(ctx: *anyopaque, event: zb.SetBlockToServer) !void {
         world.lock_world();
         defer world.unlock_world();
 
-        try self.send_block_change(event.x, event.y, event.z, world.data.get_block(event.x, event.y, event.z));
+        try self.send_block_change(event.x, event.y, event.z, world.provider.get_block(event.x, event.y, event.z));
         return;
     }
 
@@ -801,10 +840,10 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     defer world.unlock_world();
 
     if (!self.session_open()) {
-        self.send_block_change(event.x, event.y, event.z, world.data.get_block(event.x, event.y, event.z)) catch {};
+        self.send_block_change(event.x, event.y, event.z, world.provider.get_block(event.x, event.y, event.z)) catch {};
         return;
     }
-    const dims = world.data.dims;
+    const dims = world.provider.dims();
     if (event.x >= dims.length or event.y >= dims.height or event.z >= dims.depth) return;
 
     // Validate untrusted mode bytes before converting to an enum.
@@ -816,7 +855,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
         return;
     }
 
-    const old_block = world.data.get_block(event.x, event.y, event.z);
+    const old_block = world.provider.get_block(event.x, event.y, event.z);
 
     var emitted: u32 = 0;
     if (mode == .destroy) {
@@ -836,7 +875,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
         // Reassert this cell to undo optimistic client placement before
         // upgrading the slab below.
         if (block == .slab and event.y > 0) {
-            const below = world.data.get_block(event.x, event.y - 1, event.z);
+            const below = world.provider.get_block(event.x, event.y - 1, event.z);
             if (below == .slab) {
                 Server.broadcast_block_change(event.x, event.y, event.z, old_block);
                 _ = world.set_block(Server.block_change_sink, event.x, event.y - 1, event.z, .double_slab);
@@ -858,7 +897,7 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     // settled cell so the client's predicted state cannot drift. Committed
     // operations already corrected clients through the change sink.
     if (emitted == 0) {
-        const settled = world.data.get_block(event.x, event.y, event.z);
+        const settled = world.provider.get_block(event.x, event.y, event.z);
         if (settled != if (mode == .destroy) blocks.Block.air else block) {
             Server.broadcast_block_change(event.x, event.y, event.z, settled);
         }
@@ -891,6 +930,156 @@ pub fn drain_packets(self: *Client) void {
     while (self.try_process_packet()) {}
 }
 
+pub const ReceivePollResult = Host.ReceivePollResult;
+
+pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, poll_ms: i64) ReceivePollResult {
+    assert(dst.len > 0);
+    assert(poll_ms > 0);
+    if (Host.receive_poll) |poll| return poll(io, stream, dst, poll_ms);
+    if (comptime caps.network.afd_sockets) {
+        // Threaded's receiveTimeout always fails with ConcurrencyUnavailable
+        // on Windows sockets, so let AFD enforce the poll timeout instead.
+        const windows = std.os.windows;
+        const NtStatus = @field(windows, "NTSTATUS");
+        var poll: extern struct {
+            timeout: i64,
+            handle_count: u32,
+            exclusive: u32,
+            handle: std.Io.net.Socket.Handle,
+            events: u32,
+            status: NtStatus,
+        } = .{
+            .timeout = -poll_ms * 10_000,
+            .handle_count = 1,
+            .exclusive = 0,
+            .handle = stream.socket.handle,
+            .events = 0x01 | 0x08 | 0x10, // AFD_POLL_RECEIVE | DISCONNECT | ABORT
+            .status = @field(NtStatus, "SUCCESS"),
+        };
+        const poll_bytes = std.mem.asBytes(&poll);
+        const polled = io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
+            .code = @field(@field(@field(windows, "IOCTL"), "AFD"), "POLL"),
+            .in = poll_bytes,
+            .out = poll_bytes,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        switch (polled.device_io_control.u.Status) {
+            @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) return .timeout,
+            else => return .failed,
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        const n = (read.net_read catch return .failed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    if (comptime caps.network.psp_select_sockets) {
+        // pspsdk's Io.batchAwaitConcurrent panics, so poll with sceNetInetSelect
+        // before issuing a single net_read.
+        const FdSet = extern struct { fds_bits: [8]u32 };
+        const Timeval = extern struct { tv_sec: u32, tv_usec: u32 };
+        const psp = struct {
+            extern fn sceNetInetSelect(
+                n: c_int,
+                readfds: ?*FdSet,
+                writefds: ?*FdSet,
+                exceptfds: ?*FdSet,
+                timeout: ?*Timeval,
+            ) callconv(.c) c_int;
+            extern fn sceNetInetGetErrno() callconv(.c) c_int;
+        };
+
+        io.checkCancel() catch return .canceled;
+
+        const fd = stream.socket.handle;
+        if (fd < 0 or fd >= 256) return .failed;
+        const fd_u: usize = @intCast(fd);
+        var readfds: FdSet = .{ .fds_bits = @splat(0) };
+        readfds.fds_bits[fd_u >> 5] = @as(u32, 1) << @intCast(fd_u & 31);
+        const sec = @divTrunc(poll_ms, 1000);
+        const usec = @rem(poll_ms, 1000) * 1000;
+        var tv: Timeval = .{
+            .tv_sec = @intCast(Math.min(sec, @as(i64, std.math.maxInt(u32)))),
+            .tv_usec = @intCast(usec),
+        };
+
+        const ready = psp.sceNetInetSelect(fd + 1, &readfds, null, null, &tv);
+        if (ready == 0) return .timeout;
+        if (ready < 0) {
+            const eintr: c_int = 4;
+            if (psp.sceNetInetGetErrno() == eintr) return .timeout;
+            return .failed;
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = fd,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        const n = (read.net_read catch return .failed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    if (comptime caps.network.switch_poll_sockets) {
+        // Switch's newlib_io inherits Io.failing.batchAwaitConcurrent, so poll
+        // readability via newlib poll() before issuing a single net_read.
+        const PollFd = extern struct {
+            fd: c_int,
+            events: c_short,
+            revents: c_short,
+        };
+        const switch_c = struct {
+            extern fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) callconv(.c) c_int;
+            extern fn __errno() callconv(.c) *c_int;
+        };
+
+        io.checkCancel() catch return .canceled;
+
+        const poll_in: c_short = 0x0001;
+        var pfd = [_]PollFd{.{
+            .fd = stream.socket.handle,
+            .events = poll_in,
+            .revents = 0,
+        }};
+        const timeout_ms: c_int = @intCast(Math.min(poll_ms, @as(i64, std.math.maxInt(c_int))));
+        const ready = switch_c.poll(&pfd, 1, timeout_ms);
+        if (ready == 0) return .timeout;
+        if (ready < 0) {
+            const eintr: c_int = 4;
+            if (switch_c.__errno().* == eintr) return .timeout;
+            return .failed;
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        const n = (read.net_read catch return .failed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .real } };
+    const msg = stream.socket.receiveTimeout(io, dst, timeout) catch |err| switch (err) {
+        error.Timeout => return .timeout,
+        error.Canceled => return .canceled,
+        else => return .failed,
+    };
+    return if (msg.data.len == 0) .closed else .{ .bytes = msg.data.len };
+}
+
 /// Drain outbound packets between reads on this client's connection thread.
 pub fn read_loop(self: *Client) void {
     const stream = self.stream orelse {
@@ -911,7 +1100,7 @@ pub fn read_loop(self: *Client) void {
 
     while (self.is_connected()) {
         _ = self.check_auth_deadline();
-        self.drain_outbound();
+        _ = self.drain_outbound();
         if (self.transport.?.load(.acquire) == .closing) {
             self.mark_closed();
             stream.shutdown(Server.io, .both) catch {};
@@ -929,7 +1118,7 @@ pub fn read_loop(self: *Client) void {
                 },
             };
             if (!processed) {
-                self.drain_outbound();
+                _ = self.drain_outbound();
                 self.mark_closed();
                 stream.shutdown(Server.io, .both) catch {};
                 return;
@@ -944,66 +1133,15 @@ pub fn read_loop(self: *Client) void {
         in_len = remaining;
         assert(in_len < inbuf.len);
 
-        const recv_poll_ms = 25;
-        const recv_poll_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(recv_poll_ms), .clock = .real } };
-
-        const received: usize = if (comptime caps.network.afd_sockets) recv: {
-            // Threaded's receiveTimeout always fails with ConcurrencyUnavailable
-            // on Windows sockets, so let FD enforce the poll timeout instead.
-            const windows = std.os.windows;
-            const NtStatus = @field(windows, "NTSTATUS");
-            var poll: extern struct {
-                timeout: i64,
-                handle_count: u32,
-                exclusive: u32,
-                handle: std.Io.net.Socket.Handle,
-                events: u32,
-                status: NtStatus,
-            } = .{
-                .timeout = -recv_poll_ms * 10_000,
-                .handle_count = 1,
-                .exclusive = 0,
-                .handle = stream.socket.handle,
-                .events = 0x01 | 0x08 | 0x10, // AFD_POLL_RECEIVE | DISCONNECT | ABORT
-                .status = @field(NtStatus, "SUCCESS"),
-            };
-            const poll_bytes = std.mem.asBytes(&poll);
-            const polled = Server.io.operate(.{ .device_io_control = .{
-                .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = true } },
-                .code = @field(@field(@field(windows, "IOCTL"), "AFD"), "POLL"),
-                .in = poll_bytes,
-                .out = poll_bytes,
-            } }) catch return;
-            switch (polled.device_io_control.u.Status) {
-                @field(NtStatus, "SUCCESS"), @field(NtStatus, "TIMEOUT") => if (poll.handle_count == 0) continue,
-                else => {
-                    self.mark_closed();
-                    return;
-                },
-            }
-
-            var bufs = [_][]u8{inbuf[in_len..]};
-            const read = Server.io.operate(.{ .net_read = .{
-                .socket_handle = stream.socket.handle,
-                .data = &bufs,
-            } }) catch return;
-            break :recv (read.net_read catch {
-                self.mark_closed();
-                return;
-            }).data_len;
-        } else (stream.socket.receiveTimeout(Server.io, inbuf[in_len..], recv_poll_timeout) catch |err| switch (err) {
-            error.Timeout => continue,
-            error.Canceled => return,
-            else => {
+        switch (receive_poll(Server.io, stream, inbuf[in_len..], 25)) {
+            .bytes => |n| in_len += n,
+            .timeout => continue,
+            .canceled => return,
+            .closed, .failed => {
                 self.mark_closed();
                 return;
             },
-        }).data.len;
-        if (received == 0) {
-            self.mark_closed();
-            return;
         }
-        in_len += received;
     }
 }
 
