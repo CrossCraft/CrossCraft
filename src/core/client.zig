@@ -7,6 +7,7 @@ const world = @import("world.zig");
 const proto = @import("protocol.zig");
 
 const Server = @import("server.zig");
+const Host = @import("host.zig");
 const compress_worker = @import("compress_worker.zig");
 const outbound_queue = @import("outbound_queue.zig");
 const Math = @import("math");
@@ -929,17 +930,12 @@ pub fn drain_packets(self: *Client) void {
     while (self.try_process_packet()) {}
 }
 
-pub const ReceivePollResult = union(enum) {
-    bytes: usize,
-    timeout,
-    canceled,
-    closed,
-    failed,
-};
+pub const ReceivePollResult = Host.ReceivePollResult;
 
 pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, poll_ms: i64) ReceivePollResult {
     assert(dst.len > 0);
     assert(poll_ms > 0);
+    if (Host.receive_poll) |poll| return poll(io, stream, dst, poll_ms);
     if (comptime caps.network.afd_sockets) {
         // Threaded's receiveTimeout always fails with ConcurrencyUnavailable
         // on Windows sockets, so let AFD enforce the poll timeout instead.
@@ -1026,6 +1022,47 @@ pub fn receive_poll(io: std.Io, stream: *const std.Io.net.Stream, dst: []u8, pol
         var bufs = [_][]u8{dst};
         const read = io.operate(.{ .net_read = .{
             .socket_handle = fd,
+            .data = &bufs,
+        } }) catch |err| return switch (err) {
+            error.Canceled => .canceled,
+        };
+        const n = (read.net_read catch return .failed).data_len;
+        return if (n == 0) .closed else .{ .bytes = n };
+    }
+
+    if (comptime caps.network.switch_poll_sockets) {
+        // Switch's newlib_io inherits Io.failing.batchAwaitConcurrent, so poll
+        // readability via newlib poll() before issuing a single net_read.
+        const PollFd = extern struct {
+            fd: c_int,
+            events: c_short,
+            revents: c_short,
+        };
+        const switch_c = struct {
+            extern fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) callconv(.c) c_int;
+            extern fn __errno() callconv(.c) *c_int;
+        };
+
+        io.checkCancel() catch return .canceled;
+
+        const poll_in: c_short = 0x0001;
+        var pfd = [_]PollFd{.{
+            .fd = stream.socket.handle,
+            .events = poll_in,
+            .revents = 0,
+        }};
+        const timeout_ms: c_int = @intCast(Math.min(poll_ms, @as(i64, std.math.maxInt(c_int))));
+        const ready = switch_c.poll(&pfd, 1, timeout_ms);
+        if (ready == 0) return .timeout;
+        if (ready < 0) {
+            const eintr: c_int = 4;
+            if (switch_c.__errno().* == eintr) return .timeout;
+            return .failed;
+        }
+
+        var bufs = [_][]u8{dst};
+        const read = io.operate(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
             .data = &bufs,
         } }) catch |err| return switch (err) {
             error.Canceled => .canceled,

@@ -479,7 +479,7 @@ fn add_meshing(b: *std.Build, root: *std.Build.Module, core: *std.Build.Module, 
 }
 
 fn add_engine_services(b: *std.Build, root: *std.Build.Module, core: *std.Build.Module) void {
-    root.addImport("engine_services", b.createModule(.{
+    const mod = b.createModule(.{
         .root_source_file = b.path("src/engine_services.zig"),
         .target = root.resolved_target.?,
         .optimize = root.optimize.?,
@@ -488,5 +488,9 @@ fn add_engine_services(b: *std.Build, root: *std.Build.Module, core: *std.Build.
             .{ .name = "capabilities", .module = root.import_table.get("capabilities").? },
             .{ .name = "core", .module = core },
         },
-    }));
+    });
+    if (root.import_table.get("zitrus")) |zitrus_mod| {
+        mod.addImport("zitrus", zitrus_mod);
+    }
+    root.addImport("engine_services", mod);
 }

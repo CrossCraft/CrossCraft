@@ -122,7 +122,12 @@ pub fn start(
     for (self.connection_pool) |*slot| slot.* = .{ .owner = self };
 
     const server_ip = try std.Io.net.IpAddress.parseIp4("0.0.0.0", config.port);
-    self.listener = try server_ip.listen(io, .{ .reuse_address = true });
+    // Console socket pools (e.g. 3DS soc:u) fail accept with ENOMEM on std's default 128 backlog.
+    const backlog: u31 = @intCast(Math.min(config.max_pending, @as(usize, 128)));
+    self.listener = try server_ip.listen(io, .{
+        .reuse_address = true,
+        .kernel_backlog = backlog,
+    });
     errdefer self.listener.deinit(io);
 
     self.running.store(true, .release);
@@ -522,6 +527,7 @@ fn accept_loop_entry(ctx: *anyopaque) void {
             conn.close(self.io);
             return;
         }
+        if (Host.configure_accepted_stream) |configure| configure(self.io, conn);
         if (self.hooks.configure_stream) |configure| configure(conn);
         log.info("Client connected: {}", .{conn.socket.address});
 

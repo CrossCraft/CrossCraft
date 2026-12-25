@@ -42,3 +42,14 @@ pub fn join_thread(allocator: std.mem.Allocator, handle: ThreadHandle) void {
     const spawner = thread_spawner orelse unreachable;
     spawner.join(allocator, handle);
 }
+
+pub const ReceivePollResult = union(enum) {
+    bytes: usize,
+    timeout,
+    canceled,
+    closed,
+    failed,
+};
+
+pub var receive_poll: ?*const fn (std.Io, *const std.Io.net.Stream, []u8, i64) ReceivePollResult = null;
+pub var configure_accepted_stream: ?*const fn (std.Io, std.Io.net.Stream) void = null;

@@ -14,6 +14,11 @@ pub const network = struct {
     pub const afd_sockets = builtin.os.tag == .windows;
     /// pspsdk's std.Io panics on batchAwaitConcurrent (used by receiveTimeout).
     pub const psp_select_sockets = builtin.os.tag == .psp;
+    /// zitrus's receiveTimeout uses a broken Poll layout and netReceiveOne hits
+    /// unreachable on TCP sockets; accepted sockets also stay blocking on soc:u.
+    pub const n3ds_soc_sockets = builtin.os.tag == .@"3ds";
+    /// Switch's newlib_io inherits Io.failing.batchAwaitConcurrent (unreachable).
+    pub const switch_poll_sockets = builtin.os.tag == .@"switch";
 };
 
 /// Evaluated for the build host when imported by the resource pack tool.
