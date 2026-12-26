@@ -68,6 +68,7 @@ jobs:
           - { os: ubuntu-latest,  target: x86_64-windows-gnu, name: windows,         kind: server, extra: -Dcpu=x86_64_v3 }
           - { os: ubuntu-latest,  target: mipsel-psp,         name: psp,        kind: game,   extra: "" }
           - { os: ubuntu-latest,  target: arm-3ds,            name: 3ds,        kind: game,   extra: "" }
+          - { os: ubuntu-latest,                              name: web,        kind: game }
     runs-on: ${{ matrix.os }}
     name: dev ${{ matrix.kind }} (${{ matrix.name }})
     steps:
@@ -86,13 +87,17 @@ jobs:
 
       # macOS game: SDL3 is vendored and statically linked; the only system
       # dependency is MoltenVK, which Aether.exportArtifact bundles into the
-      # .app. Other targets vendor everything.
+      # .app. Web game needs host spirv-cross to transpile WebGL2 shaders.
       - name: Install macOS dependencies
         if: matrix.name == 'mac' && matrix.kind == 'game'
         run: brew install molten-vk
 
+      - name: Install web dependencies
+        if: matrix.name == 'web' && matrix.kind == 'game'
+        run: sudo apt-get update && sudo apt-get install -y spirv-cross
+
       - name: Build
-        if: matrix.name != 'mac'
+        if: matrix.name != 'mac' && matrix.name != 'web'
         run: zig build ${{ matrix.kind }} -Dtarget=${{ matrix.target }} -Doptimize=safe ${{ matrix.extra }} -Dskip-pack=true
 
       # macOS builds natively. SDL's build demands --sysroot for any explicit
@@ -104,7 +109,32 @@ jobs:
         if: matrix.name == 'mac'
         run: zig build ${{ matrix.kind }} -Doptimize=safe -Dskip-pack=true
 
+      - name: Build (web)
+        if: matrix.name == 'web'
+        run: zig build web -Doptimize=safe -Dskip-pack=true
+
+      - name: Verify web artifact
+        if: matrix.name == 'web'
+        shell: bash
+        run: |
+          for file in index.html aether.js aether_app.js Aether.wasm resources.manifest saves/origins.cw; do
+            test -s "zig-out/web/$file" || { echo "missing or empty zig-out/web/$file"; exit 1; }
+          done
+          test ! -e "zig-out/web/pack.zip" || { echo "unexpected pack.zip in dev web artifact"; exit 1; }
+          grep -Fxq "pack.zip" zig-out/web/resources.manifest || { echo "pack.zip missing from resources.manifest"; exit 1; }
+          grep -Fxq "saves/origins.cw" zig-out/web/resources.manifest || { echo "saves/origins.cw missing from resources.manifest"; exit 1; }
+          echo "Web dev bundle OK"
+
+      - name: Upload web artifact
+        if: matrix.name == 'web'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-${{ matrix.kind }}_${{ matrix.name }}
+          path: zig-out/web/
+          if-no-files-found: error
+
       - name: Upload artifact
+        if: matrix.name != 'web'
         uses: actions/upload-artifact@v7
         with:
           name: dev-${{ matrix.kind }}_${{ matrix.name }}
@@ -180,6 +210,7 @@ jobs:
           - { os: ubuntu-latest,  target: x86_64-windows-gnu, name: windows,         kind: server, extra: -Dcpu=x86_64_v3 }
           - { os: ubuntu-latest,  target: mipsel-psp,         name: psp,        kind: game,   extra: "" }
           - { os: ubuntu-latest,  target: arm-3ds,            name: 3ds,        kind: game,   extra: "" }
+          - { os: ubuntu-latest,                              name: web,        kind: game }
     runs-on: ${{ matrix.os }}
     name: rel ${{ matrix.kind }} (${{ matrix.name }})
     steps:
@@ -199,6 +230,10 @@ jobs:
       - name: Install macOS dependencies
         if: matrix.name == 'mac' && matrix.kind == 'game'
         run: brew install molten-vk
+
+      - name: Install web dependencies
+        if: matrix.name == 'web' && matrix.kind == 'game'
+        run: sudo apt-get update && sudo apt-get install -y spirv-cross
 
       # Server never packs resources and only ships for PC targets.
       - name: Build server
@@ -237,9 +272,15 @@ jobs:
         if: matrix.kind == 'game' && matrix.name == '3ds'
         run: zig build game -Dtarget=${{ matrix.target }} -Doptimize=safe ${{ matrix.extra }}
 
-      # Ship the archival world with every release artifact. macOS game
-      # bundles receive it from build.zig before signing; console builds and
-      # CWD-based desktop/server artifacts are copied here.
+      # Web game: build.zig produces the static WASM bundle (including pack.zip
+      # and saves/origins.cw) under zig-out/web/.
+      - name: Build game (web)
+        if: matrix.kind == 'game' && matrix.name == 'web'
+        run: zig build web -Doptimize=safe
+
+      # Ship the archival world with every release artifact. macOS and web game
+      # bundles receive it from build.zig; console builds and CWD-based
+      # desktop/server artifacts are copied here.
       - name: Bundle archival saves
         shell: bash
         run: |
@@ -247,10 +288,11 @@ jobs:
             game_psp) bundle="zig-out/bin/CrossCraft-Classic-PSP" ;;
             game_3ds) bundle="zig-out/bin/CrossCraft-Classic-3DS" ;;
             game_mac) bundle="zig-out/bin/CrossCraft-Classic.app/Contents/Resources" ;;
+            game_web) bundle="zig-out/web" ;;
             *) bundle="zig-out/bin" ;;
           esac
           test -d "$bundle" || { echo "missing release bundle $bundle"; exit 1; }
-          if [[ "${{ matrix.kind }}_${{ matrix.name }}" != "game_mac" ]]; then
+          if [[ "${{ matrix.kind }}_${{ matrix.name }}" != "game_mac" && "${{ matrix.kind }}_${{ matrix.name }}" != "game_web" ]]; then
             cp -R saves "$bundle/"
           fi
           test -s "$bundle/saves/origins.cw" || { echo "missing bundled saves/origins.cw"; exit 1; }
@@ -310,6 +352,21 @@ jobs:
           test "$size" -gt 1000000 || { echo "pack.zip only $size bytes (truncated?)"; exit 1; }
           echo "3DS game OK (.3dsx + pack.zip $size bytes)"
 
+      - name: Verify web game artifact
+        if: matrix.kind == 'game' && matrix.name == 'web'
+        shell: bash
+        run: |
+          for file in index.html aether.js aether_app.js Aether.wasm resources.manifest; do
+            test -s "zig-out/web/$file" || { echo "missing or empty zig-out/web/$file"; exit 1; }
+          done
+          pack="zig-out/web/pack.zip"
+          test -f "$pack" || { echo "missing $pack"; exit 1; }
+          size=$(wc -c <"$pack")
+          test "$size" -gt 1000000 || { echo "pack.zip only $size bytes (truncated?)"; exit 1; }
+          grep -Fxq "pack.zip" zig-out/web/resources.manifest || { echo "pack.zip missing from resources.manifest"; exit 1; }
+          grep -Fxq "saves/origins.cw" zig-out/web/resources.manifest || { echo "saves/origins.cw missing from resources.manifest"; exit 1; }
+          echo "Web game OK (Aether.wasm + pack.zip $size bytes)"
+
       - name: Upload macOS .app
         if: matrix.kind == 'game' && matrix.name == 'mac'
         uses: actions/upload-artifact@v7
@@ -318,8 +375,16 @@ jobs:
           path: CrossCraft-Classic-macos.zip
           if-no-files-found: error
 
+      - name: Upload web artifact
+        if: matrix.kind == 'game' && matrix.name == 'web'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.kind }}_${{ matrix.name }}
+          path: zig-out/web/
+          if-no-files-found: error
+
       - name: Upload artifact
-        if: matrix.kind != 'game' || matrix.name != 'mac'
+        if: matrix.kind != 'game' || (matrix.name != 'mac' && matrix.name != 'web')
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.kind }}_${{ matrix.name }}

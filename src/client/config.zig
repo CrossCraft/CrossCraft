@@ -69,7 +69,9 @@ pub fn apply_runtime_budgets(engine: *Engine, lan_open: bool) void {
     else
         0;
     const want_user = Math.max(profile.rt_user, gameplay_user_budget()) + lan_extra;
-    const total: u32 = @intCast(main_memory_bytes());
+    // PoolAlloc stores its own bitmap metadata inside the backing buffer, so
+    // budgeting against raw main_memory_bytes would overcommit physical memory.
+    const total: u32 = @intCast(engine.pool.capacity());
     assert(want_user + profile.rt_audio < total);
 
     set_budget_clamped(engine, .audio, profile.rt_audio);
@@ -100,4 +102,53 @@ fn set_budget_clamped(engine: *Engine, pool: Util.Pool, want: u32) void {
     const target = Math.max(want, engine.pool_used(pool));
     engine.set_budget(pool, target) catch |err|
         log.err("set_budget({s}, {d}) failed after clamp: {}", .{ @tagName(pool), target, err });
+}
+
+test "apply_runtime_budgets stays within physical PoolAlloc capacity" {
+    if (!caps.render.headless) return error.SkipZigTest;
+
+    const NoopState = struct {
+        fn init(_: *anyopaque, _: *Engine) anyerror!void {}
+        fn deinit(_: *anyopaque, _: *Engine) void {}
+        fn tick(_: *anyopaque, _: *Engine) anyerror!void {}
+        fn update(_: *anyopaque, _: *Engine, _: f32, _: *const Util.BudgetContext) anyerror!void {}
+    };
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPath(std.testing.io, &path_buf);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+
+    try environ.put("XDG_DATA_HOME", path_buf[0..path_len]);
+
+    const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(64), 36 * Mb);
+    defer std.testing.allocator.free(backing);
+
+    var engine: Engine = undefined;
+    var ctx: u8 = 0;
+    const state = ae.Core.State{ .ptr = &ctx, .tab = &.{
+        .init = NoopState.init,
+        .deinit = NoopState.deinit,
+        .tick = NoopState.tick,
+        .update = NoopState.update,
+        .draw = NoopState.update,
+    } };
+    const engine_cfg = Engine.Config{
+        .app_name = "runtime-budget-capacity-test",
+        .memory = .{ .render = 4 * Mb, .audio = 1 * Mb, .frame = 0, .user = 30 * Mb },
+    };
+    try engine.init(std.testing.io, &environ, backing, &engine_cfg, &state);
+    defer engine.deinit();
+
+    try core.World.provider.init_fixed_in_place(std.testing.allocator, core.world_dims.WorldDims.init(128, 64, 128), 0);
+    defer core.World.provider.deinit();
+
+    apply_runtime_budgets(&engine, false);
+    try std.testing.expect(engine.total_budget() <= engine.pool.capacity());
+
+    apply_runtime_budgets(&engine, true);
+    try std.testing.expect(engine.total_budget() <= engine.pool.capacity());
 }

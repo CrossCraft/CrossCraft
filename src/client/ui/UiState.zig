@@ -9,8 +9,13 @@ hovered: ?WidgetId = null,
 captured: ?WidgetId = null,
 active_text: ?WidgetId = null,
 seed_focus: bool = false,
+pub fn init_storage(self: *State, allocator: std.mem.Allocator) !void {
+    if (self.implementation == null) {
+        self.implementation = try ae.Ui.State.init(allocator, .{ .focusables = 64, .scrolls = 4, .stack_depth = 8 });
+    }
+}
 pub fn get(self: *State, allocator: std.mem.Allocator) *ae.Ui.State {
-    if (self.implementation == null) self.implementation = ae.Ui.State.init(allocator, .{ .focusables = 64, .scrolls = 4, .stack_depth = 8 }) catch @panic("UI state allocation failed");
+    self.init_storage(allocator) catch @panic("UI state allocation failed");
     self.implementation.?.focused = self.focused;
     self.implementation.?.seed_focus = self.seed_focus;
     return &self.implementation.?;

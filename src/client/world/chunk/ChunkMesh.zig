@@ -14,11 +14,11 @@ pub const BatchMesh = Rendering.MeshType(Vertex);
 pub const BatchMeshData = Rendering.MeshDataType(Vertex);
 
 opaque_data: BatchMeshData,
-@"opaque": BatchMesh,
+@"opaque": ?BatchMesh,
 trans_data: BatchMeshData,
-trans: BatchMesh,
+trans: ?BatchMesh,
 fluid_data: BatchMeshData,
-fluid: BatchMesh,
+fluid: ?BatchMesh,
 cx: i32,
 sy: i32,
 cz: i32,
@@ -37,23 +37,16 @@ allocator: std.mem.Allocator,
 
 const ChunkMesh = @This();
 
-const fenced_desc: Rendering.mesh.Desc = .{ .retention = .fenced };
+pub const fenced_desc: Rendering.mesh.Desc = .{ .retention = .fenced };
 
-pub fn init(allocator: std.mem.Allocator, cx: i32, sy: i32, cz: i32) !ChunkMesh {
-    var opaque_mesh = try BatchMesh.init(&fenced_desc);
-    errdefer opaque_mesh.deinit();
-
-    var trans_mesh = try BatchMesh.init(&fenced_desc);
-    errdefer trans_mesh.deinit();
-
-    const fluid_mesh = try BatchMesh.init(&fenced_desc);
+pub fn init(allocator: std.mem.Allocator, cx: i32, sy: i32, cz: i32) ChunkMesh {
     return .{
         .opaque_data = .{ .vertices = .empty, .indices = .empty },
-        .@"opaque" = opaque_mesh,
+        .@"opaque" = null,
         .trans_data = .{ .vertices = .empty, .indices = .empty },
-        .trans = trans_mesh,
+        .trans = null,
         .fluid_data = .{ .vertices = .empty, .indices = .empty },
-        .fluid = fluid_mesh,
+        .fluid = null,
         .cx = cx,
         .sy = sy,
         .cz = cz,
@@ -76,22 +69,28 @@ pub fn update_animation(self: *ChunkMesh, dt: f32) void {
     }
 }
 
-pub fn deinit(self: *ChunkMesh) void {
-    self.@"opaque".deinit();
-    self.trans.deinit();
-    self.fluid.deinit();
-    self.opaque_data.deinit(self.allocator);
-    self.trans_data.deinit(self.allocator);
-    self.fluid_data.deinit(self.allocator);
+pub fn deinit(self: *ChunkMesh) u32 {
+    const released = self.clear();
     self.* = undefined;
+    return released;
 }
 
-/// Release vertex data but keep GPU handles alive for reuse.
-pub fn clear(self: *ChunkMesh) void {
+/// Release vertex data and GPU handles so empty or evicted sections do not occupy backend mesh slots.
+pub fn clear(self: *ChunkMesh) u32 {
+    var released: u32 = 0;
+    inline for (.{ &self.@"opaque", &self.trans, &self.fluid }) |mesh| {
+        if (mesh.*) |*m| {
+            m.deinit();
+            mesh.* = null;
+            released += 1;
+        }
+    }
     const a = self.allocator;
     self.opaque_data.clear_and_free(a);
     self.trans_data.clear_and_free(a);
     self.fluid_data.clear_and_free(a);
+    assert(released <= 3);
+    return released;
 }
 
 /// Empty without clear_retaining_capacity, whose safe-build memset of the old contents cost up to ~0.7 ms per section on PSP.
@@ -103,11 +102,13 @@ pub fn truncate(data: *BatchMeshData) void {
 /// Draw opaque geometry only. Call front-to-back. Directions whose faces all point away from `eye` are skipped.
 pub fn draw_opaque(self: *ChunkMesh, eye: [3]f32) void {
     if (self.opaque_data.vertices.items.len == 0) return;
+    assert(self.@"opaque" != null);
+    var mesh = &self.@"opaque".?;
     self.drawn_fence = Rendering.gfx.api.gpu_fence();
     const m = model_matrix(self, scale_opaque);
     // The bounce animation moves the section off its grid bounds.
     if (self.anim_progress < 1.0) {
-        self.@"opaque".draw(&m);
+        mesh.draw(&m);
         return;
     }
     const lo = [3]f32{
@@ -134,24 +135,26 @@ pub fn draw_opaque(self: *ChunkMesh, eye: [3]f32) void {
         const quads: u32 = self.opaque_dir_start[d] - first;
         if (quads == 0) continue;
         // Six elements per quad: indices when indexed, vertices otherwise.
-        self.@"opaque".draw_range(&m, @as(u32, first) * 6, quads * 6);
+        mesh.draw_range(&m, @as(u32, first) * 6, quads * 6);
     }
 }
 
 /// Draw transparent geometry (leaves, glass, cross-plants). Call back-to-front.
 pub fn draw_transparent(self: *ChunkMesh) void {
     if (self.trans_data.vertices.items.len == 0) return;
+    assert(self.trans != null);
     self.drawn_fence = Rendering.gfx.api.gpu_fence();
     const m = model_matrix(self, scale_trans);
-    self.trans.draw(&m);
+    self.trans.?.draw(&m);
 }
 
 /// Draw fluid geometry (water, lava). Call back-to-front with depth writes off.
 pub fn draw_fluid(self: *ChunkMesh) void {
     if (self.fluid_data.vertices.items.len == 0) return;
+    assert(self.fluid != null);
     self.drawn_fence = Rendering.gfx.api.gpu_fence();
     const m = model_matrix(self, scale_trans);
-    self.fluid.draw(&m);
+    self.fluid.?.draw(&m);
 }
 
 // Compensate for PSP SNORM dequantization gaps. Translucent geometry needs

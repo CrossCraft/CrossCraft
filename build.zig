@@ -439,15 +439,21 @@ pub fn build(b: *std.Build) void {
     web_root.addImport("build_options", web_build_options.createModule());
 
     const web_resource_files: []const Aether.packaging.Resource = if (pack_zip_path) |pack_zip|
-        &.{.{ .path = pack_zip, .name = "pack.zip" }}
+        &.{
+            .{ .path = pack_zip, .name = "pack.zip" },
+            .{ .path = archival_save_path, .name = "saves/origins.cw" },
+        }
     else
-        &.{};
+        &.{.{ .path = archival_save_path, .name = "saves/origins.cw" }};
     const web_install = Aether.packaging.add_web_bundle(ae_dep.builder, b, web_exe, .{
         .web_resource_files = web_resource_files,
-        .web_resource_manifest = if (pack_zip_path != null) "pack.zip\n" else "",
+        // Keep pack.zip in the manifest even with -Dskip-pack so dev bundles work
+        // once a user drops pack.zip beside index.html without editing the manifest.
+        .web_resource_manifest = "pack.zip\nsaves/origins.cw\n",
     });
 
     const web_step = b.step("web", "Build the browser-playable WASM site in zig-out/web");
+    web_step.dependOn(lint_step);
     web_step.dependOn(&web_install.step);
 
     const serve_web_cmd = Aether.packaging.add_serve_web_step(

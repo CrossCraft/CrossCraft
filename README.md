@@ -11,36 +11,36 @@ Every era stays within the same source tree, allowing code changes to benefit al
 
 ## Current Status & Roadmap
 
-#### Current Phase: Classic (0.30)
+#### Current Phase: Survival Test
 
 | Component | State  |
 |-----------|--------|
-| Client    | v1.1.2 |
-| Server    | v1.2.1 |
+| Client    | v1.2.1 |
+| Server    | v1.2.0 |
 
-#### Next Version: Classic v1.2
+#### Next Version: Survival Test v1.3/2.0
 
 **Features:**
-* Byte-Identical World Generator
-* Bigger Worlds
-* World Streaming
-* Better Multiplayer in Client
+* Initial implementation of Survival Test
+* PS Vita support
+* PSP Ad-Hoc multiplayer
 
-#### Next Phase: Survival Test (0.30)
+#### Next Phase: Indev
 
 ### Client
 
-Classic Client v1.1 is a feature-complete, clean-room reimplementation of Minecraft Classic 0.30.
+Classic Client v1.2.1 is a feature-complete, clean-room reimplementation of Minecraft Classic 0.30.
 
 - **Singleplayer and multiplayer** - full client and server support for Classic 0.30
 - **Cross-platform** - Linux, macOS, Windows, PSP, 3DS, Switch and Web
 - **Cross-compatbile** - Supports ClassicWorld format for broader ecosystem, base protocol compatible with ClassiCube & others
+- **Enhanced Multiplayer** - Supports Open to LAN from singleplayer, Multiplayer server browser and CrossCraft.io accounts
 - **Full in-game settings UI** - Persistent options and control remapping
 - **Accessible UI** - Controller & Item tooltips available
 
 ### Server
 
-Classic Server v1.2 is a feature-complete Minecraft Classic 0.30 server with scriptable plugins and full support for custom heartbeats.
+Classic Server v1.2.0 is a feature-complete Minecraft Classic 0.30 server with scriptable plugins and full support for custom heartbeats.
 
 - **Luau Plugins** - A full plugin creation system allowing custom behavior for desktop servers.
 - **Administrative controls** - A full system to administer authenticated or cracked-mode servers.
