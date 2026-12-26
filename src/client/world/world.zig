@@ -104,6 +104,7 @@ cam_sy: i32,
 
 sphere_center: [3]f32,
 sphere_radius_sq: f32,
+active_chunk_meshes: u32,
 engine: *const ae.Engine,
 allocator: std.mem.Allocator,
 io: std.Io,
@@ -119,9 +120,6 @@ const Retired = struct { data: ChunkMesh.BatchMeshData, fence: u32 };
 const MaxRetired: u32 = 48;
 /// One section's worth of opaque, transparent, and fluid buffers.
 const MaxSpares: u32 = 3;
-/// Headroom kept free in the render pool so UI overlays (pause menu, inventory,
-/// HUD, chat) and dynamic effects never OOM when terrain approaches pool limits.
-const RenderUiReserve: usize = 512 * 1024;
 
 fn slot_of(self: *const WorldRenderer, cx: i32, cz: i32) u32 {
     const dim: i32 = @intCast(self.win_dim);
@@ -239,6 +237,7 @@ pub fn init_in_place(
     self.cam_sy = camera_chunk(camera.y);
     self.sphere_center = .{ camera.x, camera.y, camera.z };
     self.sphere_radius_sq = 0;
+    self.active_chunk_meshes = 0;
     self.engine = engine;
     self.allocator = allocator;
     self.io = io;
@@ -274,6 +273,7 @@ pub fn deinit(self: *WorldRenderer) void {
         if (!self.col_initialized[slot]) continue;
         self.deinit_column_slot(@intCast(slot));
     }
+    assert(self.active_chunk_meshes == 0);
     // State transitions drain the GPU, so retired buffers are free to go.
     for (self.retired[0..self.retired_len]) |*r| r.data.deinit(self.allocator);
     for (self.spares[0..self.spares_len]) |*d| d.deinit(self.allocator);
@@ -399,6 +399,7 @@ fn build_step(self: *WorldRenderer, camera: *const Camera) BuildProgress {
                 assert(counts.opaque_verts % 6 == 0 and counts.transparent_verts % 6 == 0 and counts.fluid_verts % 6 == 0);
                 const quads = [3]u32{ counts.opaque_verts / 6, counts.transparent_verts / 6, counts.fluid_verts / 6 };
                 const verts_per_quad: usize = if (Rendering.mesh.indexing_enabled) 4 else 6;
+                const pool_block: usize = 64;
                 var need_bytes: usize = 0;
                 for (&self.job_out, quads) |*out, n| {
                     if (n == 0) continue;
@@ -408,17 +409,27 @@ fn build_step(self: *WorldRenderer, camera: *const Camera) BuildProgress {
                         out.clear_and_free(self.allocator);
                     }
                     if (want_verts > out.vertices.capacity) {
-                        need_bytes += want_verts * @sizeOf(Rendering.Vertex);
+                        need_bytes += std.mem.alignForward(usize, want_verts * @sizeOf(Rendering.Vertex), pool_block);
                     }
                     if (Rendering.mesh.indexing_enabled) {
                         const want_idx = @as(usize, n) * 6;
                         if (want_idx > out.indices.capacity) {
-                            need_bytes += want_idx * @sizeOf(Rendering.mesh.Index);
+                            need_bytes += std.mem.alignForward(usize, want_idx * @sizeOf(Rendering.mesh.Index), pool_block);
                         }
                     }
                 }
+                var need_meshes: u32 = 0;
+                inline for (.{ sec.@"opaque", sec.trans, sec.fluid }, quads) |mesh, n| {
+                    if (n > 0 and mesh == null) need_meshes += 1;
+                }
 
-                var alloc_failed = need_bytes > 0 and self.engine.pool_remaining(.render) < RenderUiReserve + need_bytes;
+                const ui_reserve: usize = config.current().render_ui_reserve;
+                const avail_bytes = Math.min(
+                    self.engine.pool_remaining(.render),
+                    self.engine.pool.capacity() -| self.engine.pool.used,
+                );
+                const mesh_short = need_meshes > 0 and self.active_chunk_meshes + need_meshes > caps.render.max_chunk_meshes;
+                var alloc_failed = (need_bytes > 0 and avail_bytes < ui_reserve + need_bytes) or mesh_short;
                 if (!alloc_failed) {
                     for (&self.job_out, quads) |*out, n| {
                         if (n == 0) continue;
@@ -430,13 +441,21 @@ fn build_step(self: *WorldRenderer, camera: *const Camera) BuildProgress {
                 }
                 if (alloc_failed) {
                     var reclaimed = false;
-                    while (self.spares_len > 0) {
-                        self.spares_len -= 1;
-                        self.spares[self.spares_len].deinit(self.allocator);
-                        reclaimed = true;
+                    if (!mesh_short) {
+                        for (&self.job_out, quads) |*out, n| {
+                            if (n == 0 and (out.vertices.capacity > 0 or out.indices.capacity > 0)) {
+                                out.clear_and_free(self.allocator);
+                                reclaimed = true;
+                            }
+                        }
+                        while (self.spares_len > 0) {
+                            self.spares_len -= 1;
+                            self.spares[self.spares_len].deinit(self.allocator);
+                            reclaimed = true;
+                        }
                     }
                     if (!reclaimed) reclaimed = self.try_free_one_dormant_slot();
-                    if (!reclaimed) reclaimed = self.try_evict_farthest(camera, target);
+                    if (!reclaimed) reclaimed = self.try_evict_farthest(camera, grid_ref_dist_sq(target, camera));
                     if (!reclaimed) {
                         for (&self.job_out) |*out| out.clear_and_free(self.allocator);
                         self.job_target = null;
@@ -473,7 +492,9 @@ fn start_job(self: *WorldRenderer) BuildProgress {
         if (World.provider.is_chunk_all_air(ref.cx, ref.sy, ref.cz)) {
             sec.connectivity = meshing.mesher.all_faces_connected;
             self.retire_drawn_buffers(sec);
-            sec.clear();
+            const released = sec.clear();
+            assert(self.active_chunk_meshes >= released);
+            self.active_chunk_meshes -= released;
             mark_first_built(sec);
             self.built[idx] = true;
             self.in_queue[idx] = false;
@@ -513,26 +534,53 @@ fn finish_job(self: *WorldRenderer, sec: *ChunkMesh, idx: u32) void {
     assert(self.job_out[2].vertices.items.len == job.counts.fluid_verts / 6 * verts_per_quad);
 
     const fence_passed = Rendering.gfx.api.gpu_fence_passed(sec.drawn_fence);
+    // Free handles for empty layers before allocating any new ones.
     inline for (.{ &sec.opaque_data, &sec.trans_data, &sec.fluid_data }, .{ &sec.@"opaque", &sec.trans, &sec.fluid }, 0..) |data, mesh, k| {
         if (self.job_out[k].vertices.items.len == 0) {
+            if (mesh.*) |*m| {
+                m.deinit();
+                mesh.* = null;
+                assert(self.active_chunk_meshes > 0);
+                self.active_chunk_meshes -= 1;
+            }
             if (!fence_passed and (data.vertices.capacity > 0 or data.indices.capacity > 0)) {
                 self.retire(data.*, sec.drawn_fence);
                 data.* = .{ .vertices = .empty, .indices = .empty };
             } else {
                 data.clear_and_free(self.allocator);
             }
-        } else {
-            const old = data.*;
-            data.* = self.job_out[k];
-            self.job_out[k] = old;
-            if (!fence_passed and (old.vertices.capacity > 0 or old.indices.capacity > 0)) {
-                self.retire(old, sec.drawn_fence);
-                self.job_out[k] = if (self.spares_len > 0) blk: {
-                    self.spares_len -= 1;
-                    break :blk self.spares[self.spares_len];
-                } else .{ .vertices = .empty, .indices = .empty };
+        }
+    }
+    inline for (.{ &sec.opaque_data, &sec.trans_data, &sec.fluid_data }, .{ &sec.@"opaque", &sec.trans, &sec.fluid }, 0..) |data, mesh, k| {
+        if (self.job_out[k].vertices.items.len != 0) {
+            var have_mesh = mesh.* != null;
+            if (!have_mesh) {
+                if (ChunkMesh.BatchMesh.init(&ChunkMesh.fenced_desc)) |created| {
+                    mesh.* = created;
+                    self.active_chunk_meshes += 1;
+                    have_mesh = true;
+                } else |_| {
+                    if (!fence_passed and (data.vertices.capacity > 0 or data.indices.capacity > 0)) {
+                        self.retire(data.*, sec.drawn_fence);
+                        data.* = .{ .vertices = .empty, .indices = .empty };
+                    } else {
+                        data.clear_and_free(self.allocator);
+                    }
+                }
             }
-            mesh.update(data);
+            if (have_mesh) {
+                const old = data.*;
+                data.* = self.job_out[k];
+                self.job_out[k] = old;
+                if (!fence_passed and (old.vertices.capacity > 0 or old.indices.capacity > 0)) {
+                    self.retire(old, sec.drawn_fence);
+                    self.job_out[k] = if (self.spares_len > 0) blk: {
+                        self.spares_len -= 1;
+                        break :blk self.spares[self.spares_len];
+                    } else .{ .vertices = .empty, .indices = .empty };
+                }
+                mesh.*.?.update(data);
+            }
         }
     }
     sec.connectivity = job.connectivity;
@@ -757,7 +805,8 @@ fn recollect(self: *WorldRenderer, camera: *const Camera) void {
             if (self.col_initialized[slot]) {
                 self.retarget_column_slot(slot, cx_i, cz_i, camera);
                 self.col_loaded[slot] = true;
-            } else if (self.init_column_slot(slot, cx_i, cz_i, camera)) {
+            } else {
+                self.init_column_slot(slot, cx_i, cz_i, camera);
                 self.col_initialized[slot] = true;
                 self.col_loaded[slot] = true;
             }
@@ -790,28 +839,19 @@ fn recollect(self: *WorldRenderer, camera: *const Camera) void {
     self.lod_check_z = camera.z;
 }
 
-fn init_column_slot(self: *WorldRenderer, slot: u32, cx: i32, cz: i32, cam: *const Camera) bool {
+fn init_column_slot(self: *WorldRenderer, slot: u32, cx: i32, cz: i32, cam: *const Camera) void {
     assert(!self.col_initialized[slot]);
-    var count: u32 = 0;
     var sy = self.min_sy;
     while (sy < self.max_sy) : (sy += 1) {
         const idx = self.section_index(slot, sy);
-        self.grid[idx] = ChunkMesh.init(self.allocator, cx, sy, cz) catch {
-            var prev: u32 = 0;
-            while (prev < count) : (prev += 1) {
-                self.grid[slot * self.win_sy + prev].deinit();
-            }
-            return false;
-        };
+        self.grid[idx] = ChunkMesh.init(self.allocator, cx, sy, cz);
         self.grid[idx].near_lod = target_near_lod(cx, sy, cz, cam);
         self.grid[idx].ao_enabled = Options.current.ambient_occlusion;
         self.built[idx] = false;
         self.in_queue[idx] = false;
-        count += 1;
     }
     self.col_cx[slot] = cx;
     self.col_cz[slot] = cz;
-    return true;
 }
 
 fn retarget_column_slot(self: *WorldRenderer, slot: u32, cx: i32, cz: i32, cam: *const Camera) void {
@@ -846,7 +886,9 @@ fn free_dormant_slot(self: *WorldRenderer, slot: u32) void {
     for (0..self.win_sy) |sy_off| {
         const sec = &self.grid[base + sy_off];
         self.retire_drawn_buffers(sec);
-        sec.deinit();
+        const released = sec.deinit();
+        assert(self.active_chunk_meshes >= released);
+        self.active_chunk_meshes -= released;
     }
     self.col_initialized[slot] = false;
 }
@@ -867,7 +909,9 @@ fn deinit_column_slot(self: *WorldRenderer, slot: u32) void {
     assert(self.col_initialized[slot]);
     const base = slot * self.win_sy;
     for (0..self.win_sy) |sy_off| {
-        self.grid[base + sy_off].deinit();
+        const released = self.grid[base + sy_off].deinit();
+        assert(self.active_chunk_meshes >= released);
+        self.active_chunk_meshes -= released;
         self.built[base + sy_off] = false;
         self.in_queue[base + sy_off] = false;
     }
@@ -897,6 +941,7 @@ fn retire(self: *WorldRenderer, data: ChunkMesh.BatchMeshData, fence: u32) void 
 }
 
 fn collect_retired(self: *WorldRenderer) void {
+    const ui_reserve: usize = config.current().render_ui_reserve;
     var i: u32 = 0;
     while (i < self.retired_len) {
         const r = &self.retired[i];
@@ -904,7 +949,11 @@ fn collect_retired(self: *WorldRenderer) void {
             i += 1;
             continue;
         }
-        if (self.spares_len < MaxSpares and self.engine.pool_remaining(.render) >= RenderUiReserve) {
+        const avail_bytes = Math.min(
+            self.engine.pool_remaining(.render),
+            self.engine.pool.capacity() -| self.engine.pool.used,
+        );
+        if (self.spares_len < MaxSpares and avail_bytes >= ui_reserve) {
             ChunkMesh.truncate(&r.data);
             self.spares[self.spares_len] = r.data;
             self.spares_len += 1;
@@ -914,6 +963,38 @@ fn collect_retired(self: *WorldRenderer) void {
         self.retired_len -= 1;
         self.retired[i] = self.retired[self.retired_len];
     }
+}
+
+/// Immediately reclaim terrain memory or mesh handles so UI overlays recover
+/// from fragmentation, tight pool budgets, or backend mesh pressure.
+pub fn reclaim_for_ui(self: *WorldRenderer, camera: *const Camera) bool {
+    const before_used = self.engine.pool.used;
+    const before_meshes = self.active_chunk_meshes;
+
+    if (self.retired_len > 0) {
+        Rendering.gfx.api.drain_gpu();
+        for (self.retired[0..self.retired_len]) |*r| r.data.deinit(self.allocator);
+        self.retired_len = 0;
+    }
+    while (self.spares_len > 0) {
+        self.spares_len -= 1;
+        self.spares[self.spares_len].deinit(self.allocator);
+    }
+    for (&self.job_out) |*out| out.clear_and_free(self.allocator);
+    self.job_out_sized = false;
+    if (self.job_target != null) self.job_stale = true;
+
+    if (self.engine.pool.used < before_used or self.active_chunk_meshes < before_meshes) return true;
+
+    while (self.try_free_one_dormant_slot() or self.try_evict_farthest(camera, -1.0)) {
+        if (self.retired_len > 0) {
+            Rendering.gfx.api.drain_gpu();
+            for (self.retired[0..self.retired_len]) |*r| r.data.deinit(self.allocator);
+            self.retired_len = 0;
+        }
+        if (self.engine.pool.used < before_used or self.active_chunk_meshes < before_meshes) return true;
+    }
+    return false;
 }
 
 fn queue_unbuilt_sections(self: *WorldRenderer, cam: *const Camera) void {
@@ -1027,9 +1108,8 @@ fn flush_ordered_dirty_sections(self: *WorldRenderer, cam: *const Camera) void {
     self.build_end = count;
 }
 
-fn try_evict_farthest(self: *WorldRenderer, cam: *const Camera, target: GridRef) bool {
-    const target_dist = grid_ref_dist_sq(target, cam);
-    var best_dist: f32 = target_dist;
+fn try_evict_farthest(self: *WorldRenderer, cam: *const Camera, min_dist_sq: f32) bool {
+    var best_dist: f32 = min_dist_sq;
     var best_idx: ?u32 = null;
 
     const column_count = self.win_dim * self.win_dim;
@@ -1040,12 +1120,17 @@ fn try_evict_farthest(self: *WorldRenderer, cam: *const Camera, target: GridRef)
         const cz = self.col_cz[slot];
         var sy = self.min_sy;
         while (sy < self.max_sy) : (sy += 1) {
+            if (self.job_target) |jt| {
+                if (jt.cx == cx and jt.cz == cz and jt.sy == sy) continue;
+            }
             const idx = self.section_index(slot, sy);
-            if (!self.built[idx]) continue;
             const sec = &self.grid[idx];
             if (sec.opaque_data.vertices.capacity == 0 and
                 sec.trans_data.vertices.capacity == 0 and
-                sec.fluid_data.vertices.capacity == 0) continue;
+                sec.fluid_data.vertices.capacity == 0 and
+                sec.@"opaque" == null and
+                sec.trans == null and
+                sec.fluid == null) continue;
             const ref: GridRef = .{ .cx = cx, .cz = cz, .sy = sy };
             const d = grid_ref_dist_sq(ref, cam);
             if (d > best_dist) {
@@ -1057,7 +1142,9 @@ fn try_evict_farthest(self: *WorldRenderer, cam: *const Camera, target: GridRef)
 
     const best = best_idx orelse return false;
     self.retire_drawn_buffers(&self.grid[best]);
-    self.grid[best].clear();
+    const released = self.grid[best].clear();
+    assert(self.active_chunk_meshes >= released);
+    self.active_chunk_meshes -= released;
     self.built[best] = false;
     return true;
 }
@@ -1240,4 +1327,112 @@ pub fn terrain_fog(camera: *const Camera) Rendering.FogState {
             @as(f32, @floatFromInt(c.b)) / 255.0,
         },
     };
+}
+
+test "world renderer honors render UI reserve, lazy mesh handles, and UI reclaim" {
+    if (!caps.render.headless) return error.SkipZigTest;
+
+    const NoopState = struct {
+        fn init(_: *anyopaque, _: *ae.Engine) anyerror!void {}
+        fn deinit(_: *anyopaque, _: *ae.Engine) void {}
+        fn tick(_: *anyopaque, _: *ae.Engine) anyerror!void {}
+        fn update(_: *anyopaque, _: *ae.Engine, _: f32, _: *const ae.Util.BudgetContext) anyerror!void {}
+    };
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPath(std.testing.io, &path_buf);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+
+    try environ.put("XDG_DATA_HOME", path_buf[0..path_len]);
+
+    const ui_reserve: usize = config.current().render_ui_reserve;
+    // Leave only tight terrain headroom above render_ui_reserve so dense chunks trigger capping.
+    const render_budget = ui_reserve + 2 * 1024 * 1024;
+    const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(64), render_budget + 512 * 1024);
+    defer std.testing.allocator.free(backing);
+
+    var engine: ae.Engine = undefined;
+    var ctx: u8 = 0;
+    const state = ae.Core.State{ .ptr = &ctx, .tab = &.{
+        .init = NoopState.init,
+        .deinit = NoopState.deinit,
+        .tick = NoopState.tick,
+        .update = NoopState.update,
+        .draw = NoopState.update,
+    } };
+    const engine_cfg = ae.Engine.Config{
+        .app_name = "world-ui-reserve-test",
+        .memory = .{ .render = render_budget, .audio = 64 * 1024, .frame = 64 * 1024, .user = 64 * 1024 },
+    };
+    try engine.init(std.testing.io, &environ, backing, &engine_cfg, &state);
+    defer engine.deinit();
+
+    World.saver.io = std.testing.io;
+    const dims = core.world_dims.WorldDims.init(128, 64, 128);
+    try World.provider.init_fixed_in_place(std.testing.allocator, dims, 0);
+    defer World.provider.deinit();
+
+    // Populate the lower half with checkerboard stone (opaque-only, dense quads); leave the upper half air.
+    for (0..dims.length) |x| {
+        for (0..dims.depth) |z| {
+            for (0..32) |y| {
+                if (((x ^ y ^ z) & 1) == 0) {
+                    World.provider.apply_block(@intCast(x), @intCast(y), @intCast(z), .stone);
+                }
+            }
+        }
+    }
+    World.set_load_status(.complete);
+    defer World.set_load_status(.loading);
+
+    const saved_rd = Options.current.render_distance;
+    Options.current.render_distance = 4;
+    defer Options.current.render_distance = saved_rd;
+
+    var camera = Camera.init(64.0, 40.0, 64.0);
+    const renderer = try std.testing.allocator.create(WorldRenderer);
+    defer std.testing.allocator.destroy(renderer);
+
+    const dummy_tex = &Rendering.Texture.Default;
+    try renderer.init_in_place(
+        &engine,
+        engine.allocator(.render),
+        std.testing.io,
+        dummy_tex,
+        dummy_tex,
+        dummy_tex,
+        dummy_tex,
+        TextureAtlas.init_grid(16, 16),
+        &camera,
+    );
+    defer renderer.deinit();
+
+    // Drive chunk builds past the reserve wall and verify neither logical nor physical free space breaches it.
+    var steps: u32 = 0;
+    while (steps < 4000) : (steps += 1) {
+        const progress = renderer.build_step(&camera);
+        if (progress == .idle) break;
+    }
+
+    const avail = Math.min(
+        engine.pool_remaining(.render),
+        engine.pool.capacity() -| engine.pool.used,
+    );
+    try std.testing.expect(avail >= ui_reserve);
+    try std.testing.expect(renderer.active_chunk_meshes > 0);
+    // Upper half is all-air and lower half is opaque-only, so lazy handles stay far below 3 per section.
+    var initialized_sections: u32 = 0;
+    for (renderer.col_initialized) |is_init| {
+        if (is_init) initialized_sections += renderer.win_sy;
+    }
+    try std.testing.expect(renderer.active_chunk_meshes < initialized_sections);
+
+    const used_before = engine.pool.used;
+    const meshes_before = renderer.active_chunk_meshes;
+    try std.testing.expect(renderer.reclaim_for_ui(&camera));
+    try std.testing.expect(engine.pool.used < used_before or renderer.active_chunk_meshes < meshes_before);
 }

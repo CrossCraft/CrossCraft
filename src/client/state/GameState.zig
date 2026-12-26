@@ -209,35 +209,26 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
 
-    try self.world.init_in_place(
-        engine,
-        render_alloc,
-        engine.io,
-        ResourcePack.get_tex(.terrain),
-        ResourcePack.get_tex(.clouds),
-        ResourcePack.get_tex(.rain),
-        ResourcePack.get_tex(.particles),
-        ResourcePack.atlas,
-        &self.player.camera,
-    );
-
-    self.conn.world_renderer = &self.world;
-
-    self.player.particle_sink = &self.world.particles;
-
+    // Allocate persistent UI and overlay resources before chunk warmup so they
+    // live at the base of the render pool and cannot OOM when first opened.
     self.font_batcher = try TextFormat.init_font(render_alloc, ResourcePack.get_tex(.font));
+    errdefer self.font_batcher.deinit();
 
     self.iso_blocks = try IsoBlockDrawer.init(
         render_alloc,
         ResourcePack.get_tex(.terrain),
         ResourcePack.atlas,
     );
+    errdefer self.iso_blocks.deinit();
 
     try ui_input.ensure_registered(&engine.input);
     ui_input.set_profile(ui_input.default_profile());
     self.inventory_open = false;
     self.inventory_slot = 0;
     self.inventory_ui_state = .{};
+    try self.inventory_ui_state.init_storage(render_alloc);
+    errdefer self.inventory_ui_state.deinit();
+
     self.inventory_repeat = .{};
     var inv_i: u8 = 0;
     while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
@@ -258,13 +249,27 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     // Separate batcher guarantees the pause dim overlay flushes after gameplay UI.
     self.pause_batcher = try SpriteBatcher.init(render_alloc);
+    errdefer self.pause_batcher.deinit();
+
     self.paused = false;
     self.pause_screen = .main;
     self.pause_ui_repeat = .{};
     self.pause_ui_state = .{};
+    try self.pause_ui_state.init_storage(render_alloc);
+    errdefer self.pause_ui_state.deinit();
+
     self.pause_options_ui_state = .{};
+    try self.pause_options_ui_state.init_storage(render_alloc);
+    errdefer self.pause_options_ui_state.deinit();
+
     self.pause_controls_ui_state = .{};
+    try self.pause_controls_ui_state.init_storage(render_alloc);
+    errdefer self.pause_controls_ui_state.deinit();
+
     self.pause_dump_ui_state = .{};
+    try self.pause_dump_ui_state.init_storage(render_alloc);
+    errdefer self.pause_dump_ui_state.deinit();
+
     self.pause_options_rd_view = @floatFromInt(Options.capped_render_distance());
     self.pause_controls_capture = null;
     self.pause_controls_status = .none;
@@ -272,11 +277,28 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.dump_world_name_len = 0;
 
     self.selection = try SelectionOutline.init(render_alloc);
+    errdefer self.selection.deinit();
 
     self.steve = try SteveModel.init(render_alloc);
+    errdefer self.steve.deinit();
 
     self.held = try BlockHand.init(render_alloc, ResourcePack.atlas);
+    errdefer self.held.deinit();
+
     self.player.held_renderer = &self.held;
+
+    try self.world.init_in_place(
+        engine,
+        render_alloc,
+        engine.io,
+        ResourcePack.get_tex(.terrain),
+        ResourcePack.get_tex(.clouds),
+        ResourcePack.get_tex(.rain),
+        ResourcePack.get_tex(.particles),
+        ResourcePack.atlas,
+        &self.player.camera,
+    );
+    errdefer self.world.deinit();
 
     switch (Session.mode) {
         .singleplayer => {},
@@ -290,6 +312,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         },
     }
 
+    self.conn.world_renderer = &self.world;
+    self.player.particle_sink = &self.world.particles;
     self.inited = true;
     engine.report();
 }
@@ -629,6 +653,13 @@ fn toggle_lan(self: *@This(), engine: *Engine) void {
     }
 
     game_config.apply_runtime_budgets(engine, true);
+    const ui_reserve: usize = game_config.current().render_ui_reserve;
+    var reclaimed_for_lan = false;
+    while (Math.min(engine.pool_remaining(.render), engine.pool.capacity() -| engine.pool.used) < ui_reserve) {
+        if (!self.world.reclaim_for_ui(&self.player.camera)) break;
+        reclaimed_for_lan = true;
+    }
+    if (reclaimed_for_lan) game_config.apply_runtime_budgets(engine, true);
     const meta = World.provider.meta_const();
     const world_name = if (meta.name_len > 0) meta.name[0..meta.name_len] else "CrossCraft LAN";
     Server.server_name = proto.padded_string(world_name);
@@ -910,22 +941,30 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         engine.report();
     }
 
-    if (self.paused) {
-        try prepare_ui_batches(self, engine);
-        return;
-    }
+    if (!self.paused) {
+        const slot_block = self.player.hotbar[self.player.selected_slot];
+        self.held.update(dt, slot_block, player_in_shadow(&self.player));
 
-    const slot_block = self.player.hotbar[self.player.selected_slot];
-    self.held.update(dt, slot_block, player_in_shadow(&self.player));
-
-    if (self.player.selected_slot != self.prev_selected_slot) {
-        self.prev_selected_slot = self.player.selected_slot;
-        self.hotbar_tooltip_timer = 2.0;
-    } else if (self.hotbar_tooltip_timer > 0) {
-        self.hotbar_tooltip_timer -= dt;
-        if (self.hotbar_tooltip_timer < 0) self.hotbar_tooltip_timer = 0;
+        if (self.player.selected_slot != self.prev_selected_slot) {
+            self.prev_selected_slot = self.player.selected_slot;
+            self.hotbar_tooltip_timer = 2.0;
+        } else if (self.hotbar_tooltip_timer > 0) {
+            self.hotbar_tooltip_timer -= dt;
+            if (self.hotbar_tooltip_timer < 0) self.hotbar_tooltip_timer = 0;
+        }
     }
-    try prepare_ui_batches(self, engine);
+    while (true) {
+        prepare_ui_batches(self, engine) catch |err| switch (err) {
+            error.OutOfMemory, error.OutOfMeshes => {
+                self.font_batcher.mark_dirty();
+                self.pause_batcher.last_screen_w = 0;
+                if (self.world.reclaim_for_ui(&self.player.camera)) continue;
+                return err;
+            },
+            else => return err,
+        };
+        break;
+    }
 }
 
 fn handle_fly_tap(self: *@This()) void {

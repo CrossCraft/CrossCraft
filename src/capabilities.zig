@@ -64,6 +64,7 @@ pub const MemoryProfile = struct {
     rt_render: u32,
     rt_audio: u32,
     rt_user: u32,
+    render_ui_reserve: u32,
 };
 
 const desktop_profile: MemoryProfile = .{
@@ -82,6 +83,7 @@ const desktop_profile: MemoryProfile = .{
     .rt_render = 416 * MB,
     .rt_audio = 512 * KB,
     .rt_user = 5 * MB,
+    .render_ui_reserve = 8 * MB,
 };
 
 const web_profile: MemoryProfile = .{
@@ -102,6 +104,7 @@ const web_profile: MemoryProfile = .{
     .rt_user = desktop_profile.rt_user,
     // Leaves room for a 512x128x512 world's gameplay user budget.
     .rt_render = WEB_TOTAL_MEMORY_MB * MB - desktop_profile.rt_audio - 37 * MB,
+    .render_ui_reserve = 2 * MB,
 };
 
 /// Switch shares desktop memory; a smaller fancy-leaf radius keeps it at 60 fps
@@ -127,6 +130,7 @@ const psp_phat_profile: MemoryProfile = .{
     .rt_render = 16 * MB,
     .rt_audio = 0,
     .rt_user = 2 * MB,
+    .render_ui_reserve = 1 * MB,
 };
 
 const psp_slim_profile: MemoryProfile = .{
@@ -145,6 +149,7 @@ const psp_slim_profile: MemoryProfile = .{
     .rt_render = 33 * MB + 512 * KB,
     .rt_audio = 0 * KB,
     .rt_user = 2 * MB + 512 * KB,
+    .render_ui_reserve = 2 * MB,
 };
 
 const old_3ds_profile: MemoryProfile = .{
@@ -163,6 +168,7 @@ const old_3ds_profile: MemoryProfile = .{
     .rt_render = 29 * MB + 512 * KB,
     .rt_audio = 512 * KB,
     .rt_user = 2 * MB,
+    .render_ui_reserve = 2 * MB,
 };
 
 const new_3ds_profile: MemoryProfile = blk: {
@@ -187,6 +193,8 @@ comptime {
             @compileError("max_world_volume exceeds representable world limit");
         if (profile.lan_max_remote_players > 0 and profile.lan_out_queue_bytes < 4 * KB)
             @compileError("lan_out_queue_bytes too small for world chunks");
+        if (profile.render_ui_reserve == 0 or profile.render_ui_reserve >= profile.rt_render)
+            @compileError("render_ui_reserve must fit within rt_render");
     }
 }
 
@@ -224,6 +232,14 @@ pub fn ClientType(comptime ae: type) type {
                 else => 2 * 1_000_000,
             };
             pub const present_paces_loading = ae.platform == .nintendo_3ds or ae.platform == .nintendo_switch;
+            // Reserve backend mesh handles for HUD, pause, inventory, and world overlays.
+            pub const max_chunk_meshes: u32 = if (ae.gfx == .headless)
+                8191 - 256
+            else switch (ae.platform) {
+                .psp => 2047 - 256,
+                .nintendo_3ds => 8191 - 256,
+                else => 32767 - 512,
+            };
         };
 
         pub const controls = struct {
