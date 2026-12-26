@@ -87,10 +87,14 @@ jobs:
 
       # macOS game: SDL3 is vendored and statically linked; the only system
       # dependency is MoltenVK, which Aether.exportArtifact bundles into the
-      # .app. Other targets vendor everything.
+      # .app. Web game needs host spirv-cross to transpile WebGL2 shaders.
       - name: Install macOS dependencies
         if: matrix.name == 'mac' && matrix.kind == 'game'
         run: brew install molten-vk
+
+      - name: Install web dependencies
+        if: matrix.name == 'web' && matrix.kind == 'game'
+        run: sudo apt-get update && sudo apt-get install -y spirv-cross
 
       - name: Build
         if: matrix.name != 'mac' && matrix.name != 'web'
@@ -226,6 +230,10 @@ jobs:
       - name: Install macOS dependencies
         if: matrix.name == 'mac' && matrix.kind == 'game'
         run: brew install molten-vk
+
+      - name: Install web dependencies
+        if: matrix.name == 'web' && matrix.kind == 'game'
+        run: sudo apt-get update && sudo apt-get install -y spirv-cross
 
       # Server never packs resources and only ships for PC targets.
       - name: Build server
