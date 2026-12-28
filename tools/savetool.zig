@@ -164,6 +164,7 @@ fn save_classic_world(io: std.Io, output_path: []const u8, data: *WorldProvider)
         .dims = data.dims(),
         .seed = meta.seed,
         .tick_count = meta.tick_count,
+        .game_mode = meta.game_mode,
         .world = data,
         .io = io,
         .name = meta.name[0..meta.name_len],

@@ -152,6 +152,7 @@ fn run_server_task(
             .world = .{
                 .seed = seed,
                 .save_location = selected_save,
+                .game_mode = Session.singleplayer_game_mode orelse .classic,
                 .size = Session.singleplayer_size orelse .normal,
                 .height = Session.singleplayer_height orelse .normal,
                 .max_load_volume = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume,

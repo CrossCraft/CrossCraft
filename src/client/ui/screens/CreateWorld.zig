@@ -29,6 +29,7 @@ pub const Ctx = struct {
     seed_len: *u8,
     size: *wd.WorldSize,
     height: *wd.WorldHeight,
+    game_mode: *core.GameMode,
     max_world_volume: usize,
     create_enabled: bool,
 };
@@ -59,7 +60,18 @@ pub fn run(ui: *Ui, ctx: *Ctx) Action {
     ui.spacer(0, 2);
     {
         var row = ui.stack(.{ .axis = .horizontal, .anchor = .middle_center, .cross_align = .center, .gap = 4 });
-        _ = ui.button(wid(.gamemode), "Gamemode: Classic", .{ .width = OptionW, .enabled = false });
+        var gamemode_buf: [32]u8 = undefined;
+        const gamemode_label = std.fmt.bufPrint(
+            &gamemode_buf,
+            "Gamemode: {s}",
+            .{ctx.game_mode.label()},
+        ) catch "Gamemode";
+        if (ui.button(wid(.gamemode), gamemode_label, .{ .width = OptionW })) {
+            ctx.game_mode.* = switch (ctx.game_mode.*) {
+                .classic => .survival_test,
+                .survival_test => .classic,
+            };
+        }
         _ = ui.button(wid(.world_type), "World Type: Normal", .{ .width = OptionW, .enabled = false });
         row.end();
     }

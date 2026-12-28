@@ -27,6 +27,7 @@ pub var singleplayer_save_len: u16 = 0;
 pub var singleplayer_seed_override: ?u64 = null;
 pub var singleplayer_size: ?wd.WorldSize = null;
 pub var singleplayer_height: ?wd.WorldHeight = null;
+pub var singleplayer_game_mode: ?core.GameMode = null;
 
 // The read-loop owns mp_reader after loading; the game thread owns mp_writer.
 pub var mp_stream: ?std.Io.net.Stream = null;

@@ -255,6 +255,7 @@ cw_seed: [CreateWorld.SeedMax]u8,
 cw_seed_len: u8,
 cw_size: wd.WorldSize,
 cw_height: wd.WorldHeight,
+cw_game_mode: core.GameMode,
 cw_create_enabled: bool,
 
 dirt: *const Rendering.Texture,
@@ -357,6 +358,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.cw_seed_len = 0;
     self.cw_size = .normal;
     self.cw_height = .normal;
+    self.cw_game_mode = .classic;
     self.cw_create_enabled = false;
 
     ui_input.ensure_registered(&engine.input) catch |err|
@@ -845,6 +847,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .seed_len = &self.cw_seed_len,
                 .size = &self.cw_size,
                 .height = &self.cw_height,
+                .game_mode = &self.cw_game_mode,
                 .max_world_volume = game_config.current().max_world_volume,
                 .create_enabled = self.cw_create_enabled,
             };
@@ -1120,6 +1123,7 @@ fn update_create_world(self: *@This(), engine: *Engine, in: *const ui_input.UiIn
         .seed_len = &self.cw_seed_len,
         .size = &self.cw_size,
         .height = &self.cw_height,
+        .game_mode = &self.cw_game_mode,
         .max_world_volume = game_config.current().max_world_volume,
         .create_enabled = self.cw_create_enabled,
     };
@@ -1152,6 +1156,7 @@ fn sw_select_row(self: *@This(), engine: *Engine, row: u8) void {
     Session.singleplayer_seed_override = null;
     Session.singleplayer_size = null;
     Session.singleplayer_height = null;
+    Session.singleplayer_game_mode = null;
     LoadState.transition_here(engine);
 }
 
@@ -1184,6 +1189,7 @@ fn create_world(self: *@This(), engine: *Engine) void {
     Session.singleplayer_seed_override = Session.seed_from_text(self.cw_seed[0..self.cw_seed_len]);
     Session.singleplayer_size = self.cw_size;
     Session.singleplayer_height = self.cw_height;
+    Session.singleplayer_game_mode = self.cw_game_mode;
     LoadState.transition_here(engine);
 }
 
@@ -1277,6 +1283,7 @@ fn enter_select_world(self: *@This(), engine: *Engine) void {
     Session.singleplayer_seed_override = null;
     Session.singleplayer_size = null;
     Session.singleplayer_height = null;
+    Session.singleplayer_game_mode = null;
     self.active_screen = .select_world;
     self.sw_ui_state.open(ui_input.seed_focus_on_open());
 }
@@ -1284,6 +1291,7 @@ fn enter_select_world(self: *@This(), engine: *Engine) void {
 fn enter_create_world(self: *@This(), engine: *Engine) void {
     seed_create_world_name(self, engine);
     self.cw_seed_len = 0;
+    self.cw_game_mode = .classic;
     self.sw_delete_mode = false;
     self.refresh_create_world_available(engine);
     self.active_screen = .create_world;

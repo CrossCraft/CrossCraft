@@ -87,6 +87,7 @@ inventory_repeat: ui_input.Repeat,
 inventory_blocks: [core.blocks.InventorySlots]core.blocks.Block,
 player_list: PlayerList,
 chat: Chat,
+game_mode: World.GameMode,
 social_mode: bool,
 mp_fly_unlocked: bool,
 selection: SelectionOutline,
@@ -121,6 +122,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
+    self.game_mode = World.game_mode();
     const gameplay_set = try bindings.init(&engine.input);
     try engine.input.push_context(&.{
         .name = "gameplay",
@@ -230,9 +232,14 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer self.inventory_ui_state.deinit();
 
     self.inventory_repeat = .{};
-    var inv_i: u8 = 0;
-    while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
-        self.inventory_blocks[inv_i] = blocks.inventory_block(inv_i);
+    if (self.game_mode == .survival_test) {
+        @memset(&self.inventory_blocks, .air);
+        @memset(&self.player.hotbar, .air);
+    } else {
+        var inv_i: u8 = 0;
+        while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
+            self.inventory_blocks[inv_i] = blocks.inventory_block(inv_i);
+        }
     }
     if (Session.mode == .singleplayer) {
         self.player_list = PlayerList.init();
@@ -473,7 +480,7 @@ fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
 fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !bool {
     var list: UiDrawList = .{};
     var ui = begin_game_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
-    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
+    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active, self.game_mode);
     ui.end();
 
     switch (action) {
@@ -631,6 +638,7 @@ fn try_dump_world(self: *@This()) bool {
 
 fn toggle_lan(self: *@This(), engine: *Engine) void {
     if (comptime !caps.networking.multiplayer) return;
+    if (self.game_mode == .survival_test) return;
     assert(Session.mode == .singleplayer);
 
     if (self.lan.active) {
@@ -755,7 +763,7 @@ fn close_pause(self: *@This(), engine: *Engine) void {
 }
 
 fn open_inventory(self: *@This(), engine: *Engine) void {
-    if (self.inventory_open) return;
+    if (self.inventory_open or self.game_mode == .survival_test) return;
     self.inventory_open = true;
     self.inventory_slot = if (self.player.selected_slot < blocks.InventoryFilled)
         self.player.selected_slot
@@ -783,6 +791,7 @@ fn close_inventory(self: *@This(), engine: *Engine) void {
 }
 
 fn update_inventory_tree(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    assert(self.game_mode != .survival_test);
     var list: UiDrawList = .{};
     var ui = begin_game_ui(self, &list, &self.inventory_ui_state, in, InventoryUi.LayerBase);
     const action = InventoryUi.run(&ui, self.inventory_blocks[0..], &self.inventory_slot);
@@ -969,6 +978,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
 
 fn handle_fly_tap(self: *@This()) void {
     const event = self.player.consume_fly_tap_event() orelse return;
+    if (self.game_mode == .survival_test) return;
 
     switch (Session.mode) {
         .singleplayer => {
@@ -1101,7 +1111,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         .main => {
             var list: UiDrawList = .{};
             var ui = begin_game_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
-            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
+            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active, self.game_mode);
             ui.end();
             try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
@@ -1248,12 +1258,14 @@ fn draw_hud_prompts(self: *@This(), list: *UiDrawList) void {
         buf[n] = Prompts.cancel();
         n += 1;
     } else {
-        buf[n] = Prompts.inventory();
-        n += 1;
+        if (self.game_mode != .survival_test) {
+            buf[n] = Prompts.inventory();
+            n += 1;
+        }
         if (self.player.selected) |hit| {
             const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) {
-                if (hit.has_place) {
+                if (hit.has_place and !self.player.hotbar[self.player.selected_slot].is_air()) {
                     buf[n] = Prompts.place();
                     n += 1;
                 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const WorldDims = @import("../world_dims.zig").WorldDims;
 const WorldProvider = @import("WorldProvider.zig").WorldProvider;
+const GameMode = @import("../game_mode.zig").GameMode;
 
 const classic_dat_mod = @import("formats/classic_dat.zig");
 const classic_cw_mod = @import("formats/classic_cw.zig");
@@ -12,6 +13,7 @@ pub const SaveContext = struct {
     dims: WorldDims,
     seed: u64,
     tick_count: u64,
+    game_mode: GameMode = .classic,
     world: *WorldProvider,
     io: std.Io,
     name: []const u8,
@@ -25,6 +27,7 @@ pub const LoadOutcome = struct {
     dimensions: [3]u16,
     seed: u64,
     tick_count: u64,
+    game_mode: GameMode = .classic,
     name: [64]u8 = @splat(0),
     name_len: u8 = 0,
     uuid: [16]u8 = @splat(0),

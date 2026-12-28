@@ -1,4 +1,5 @@
 pub const world_dims = @import("world_dims.zig");
+pub const GameMode = @import("game_mode.zig").GameMode;
 pub const blocks = @import("blocks.zig");
 pub const protocol = @import("protocol.zig");
 pub const zb = @import("protocol");

@@ -1399,7 +1399,7 @@ fn do_break(self: *Player) void {
 }
 
 fn do_pick_block(self: *Player) void {
-    if (!self.mouse_captured) return;
+    if (!self.mouse_captured or World.game_mode() == .survival_test) return;
     const hit = self.selected orelse return;
     const block = World.provider.get_block(hit.x, hit.y, hit.z);
     if (!block.in_inventory()) return;

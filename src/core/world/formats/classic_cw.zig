@@ -5,6 +5,7 @@ const std = @import("std");
 const wd = @import("../../world_dims.zig");
 
 const WorldDims = wd.WorldDims;
+const GameMode = @import("../../game_mode.zig").GameMode;
 
 const fmt_mod = @import("../SaveFormat.zig");
 const SaveContext = fmt_mod.SaveContext;
@@ -101,7 +102,15 @@ fn write_classic_world_compound(ctx: SaveContext, out: *std.Io.Writer) !void {
     try out.writeInt(i32, @intCast(ctx.dims.volume()), .big);
     try ctx.world.write_blocks_yzx(ctx.io, out);
 
-    try named("Metadata", .{ .compound = &.{} }).write(out);
+    var crosscraft_children: [1]nbt.Nbt = undefined;
+    var metadata_children: [1]nbt.Nbt = undefined;
+    var metadata: []const nbt.Nbt = &.{};
+    if (ctx.game_mode != .classic) {
+        crosscraft_children[0] = named("GameMode", .{ .string = @tagName(ctx.game_mode) });
+        metadata_children[0] = named("CrossCraft", .{ .compound = &crosscraft_children });
+        metadata = &metadata_children;
+    }
+    try named("Metadata", .{ .compound = metadata }).write(out);
     try out.writeByte(@backingInt(nbt.Tag.end));
 }
 
@@ -171,6 +180,8 @@ fn read_classic_world_compound(
             }
         } else if (std.mem.eql(u8, child_name, "TimeCreated") and t == .long) {
             outcome.time_created = try reader.takeInt(i64, .big);
+        } else if (std.mem.eql(u8, child_name, "Metadata") and t == .compound) {
+            if (try read_metadata_game_mode(reader)) |mode| outcome.game_mode = mode;
         } else {
             try skip_payload(reader, t);
         }
@@ -179,6 +190,57 @@ fn read_classic_world_compound(
     if (seen_dimensions != 0b111) return error.MissingDimensions;
     if (!seen_block_array) return error.MissingBlockArray;
     return outcome;
+}
+
+fn read_metadata_game_mode(reader: *std.Io.Reader) !?GameMode {
+    var name_buf: [64]u8 = undefined;
+    var game_mode: ?GameMode = null;
+    while (true) {
+        const t = try nbt.read_tag(reader);
+        if (t == .end) break;
+        const len = try reader.takeInt(u16, .big);
+        if (len > name_buf.len) {
+            try reader.discardAll64(len);
+            try skip_payload(reader, t);
+            continue;
+        }
+        try reader.readSliceAll(name_buf[0..len]);
+        const child_name = name_buf[0..len];
+        if (!(std.ascii.eqlIgnoreCase(child_name, "CrossCraft") and t == .compound)) {
+            try skip_payload(reader, t);
+            continue;
+        }
+        while (true) {
+            const ct = try nbt.read_tag(reader);
+            if (ct == .end) break;
+            const clen = try reader.takeInt(u16, .big);
+            if (clen > name_buf.len) {
+                try reader.discardAll64(clen);
+                try skip_payload(reader, ct);
+                continue;
+            }
+            try reader.readSliceAll(name_buf[0..clen]);
+            const cc_name = name_buf[0..clen];
+            if (!(std.ascii.eqlIgnoreCase(cc_name, "GameMode") and ct == .string)) {
+                try skip_payload(reader, ct);
+                continue;
+            }
+            const slen = try reader.takeInt(u16, .big);
+            if (slen > 32) {
+                try reader.discardAll64(slen);
+                log.warn("GameMode string too long ({d} bytes); falling back to Classic", .{slen});
+                continue;
+            }
+            var mode_buf: [32]u8 = undefined;
+            try reader.readSliceAll(mode_buf[0..slen]);
+            if (GameMode.parse(mode_buf[0..slen])) |mode| {
+                game_mode = mode;
+            } else {
+                log.warn("invalid GameMode \"{s}\"; falling back to Classic", .{mode_buf[0..slen]});
+            }
+        }
+    }
+    return game_mode;
 }
 
 fn dimension_index(name: []const u8) ?u2 {

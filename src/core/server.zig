@@ -20,6 +20,7 @@ pub const WorldConfig = struct {
     seed: u64,
     save_location: []const u8,
     save_format: world.SaveFormat = world.default_format,
+    game_mode: world.GameMode = .classic,
     size: world_dims.WorldSize = .normal,
     height: world_dims.WorldHeight = .normal,
     max_load_volume: usize = world_dims.max_volume,
@@ -325,6 +326,7 @@ pub fn init(
         wcfg.max_gen_volume,
         wcfg.seed,
         wcfg.save_format,
+        wcfg.game_mode,
         storage_mode,
     );
     log.info("World geometry: {}x{}x{}", .{ wcfg.dims().length, wcfg.dims().height, wcfg.dims().depth });
