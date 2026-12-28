@@ -1,6 +1,7 @@
 pub const world_dims = @import("world_dims.zig");
 pub const GameMode = @import("game_mode.zig").GameMode;
 pub const SurvivalState = @import("game_mode.zig").SurvivalState;
+pub const survival_tables = @import("survival_tables.zig");
 pub const blocks = @import("blocks.zig");
 pub const protocol = @import("protocol.zig");
 pub const zb = @import("protocol");
