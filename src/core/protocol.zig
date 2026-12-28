@@ -1,6 +1,8 @@
 const std = @import("std");
 const zb = @import("protocol");
+const st = @import("survival_protocol");
 const Block = @import("blocks.zig").Block;
+const GameMode = @import("game_mode.zig").GameMode;
 const world_dims = @import("world_dims.zig");
 const Math = @import("math");
 
@@ -10,17 +12,22 @@ const Writer = std.Io.Writer;
 
 pub const Message = @FieldType(zb.Message, "message");
 
-pub fn packet_length_to_server(packet_id: u8) !u8 {
+pub fn packet_length_to_server(mode: GameMode, packet_id: u8) !u8 {
     return switch (packet_id) {
         0x00 => 131, // PlayerIDToServer
         0x05 => 9, // SetBlockToServer
         0x08 => 10, // PositionAndOrientationToServer
         0x0D => 66, // Message
+        0x18 => if (mode == .survival_test) 4 else error.InvalidPacketID, // HitEntityToServer
+        0x19 => if (mode == .survival_test) 3 else error.InvalidPacketID, // FireArrowToServer
+        0x1A => if (mode == .survival_test) 3 else error.InvalidPacketID, // ConsumeItemToServer
+        0x1B => if (mode == .survival_test) 1 else error.InvalidPacketID, // RespawnToServer
+        0x1C => if (mode == .survival_test) 2 else error.InvalidPacketID, // SelectSlotToServer
         else => return error.InvalidPacketID,
     };
 }
 
-pub fn packet_length_to_client(packet_id: u8) !u16 {
+pub fn packet_length_to_client(mode: GameMode, packet_id: u8) !u16 {
     return switch (packet_id) {
         0x00 => 131, // PlayerIDToClient
         0x01 => 1, // Ping
@@ -34,13 +41,21 @@ pub fn packet_length_to_client(packet_id: u8) !u16 {
         0x0D => 66, // Message
         0x0E => 65, // DisconnectPlayer
         0x0F => 2, // UpdatePlayerType
+        0x10 => if (mode == .survival_test) 21 else error.InvalidPacketID, // SpawnEntity
+        0x11 => if (mode == .survival_test) 3 else error.InvalidPacketID, // DespawnEntity
+        0x12 => if (mode == .survival_test) 11 else error.InvalidPacketID, // EntityPositionOrientation
+        0x13 => if (mode == .survival_test) 9 else error.InvalidPacketID, // EntityVelocity
+        0x14 => if (mode == .survival_test) 6 else error.InvalidPacketID, // EntityUpdate
+        0x15 => if (mode == .survival_test) 21 else error.InvalidPacketID, // PlayerInventory
+        0x16 => if (mode == .survival_test) 7 else error.InvalidPacketID, // PlayerData
+        0x17 => if (mode == .survival_test) 11 else error.InvalidPacketID, // PlayerDamage
         else => return error.InvalidPacketID,
     };
 }
 
-pub fn send_player_id_to_server(writer: *Writer, username: []const u8, key: []const u8) !void {
+pub fn send_player_id_to_server(writer: *Writer, mode: GameMode, username: []const u8, key: []const u8) !void {
     var packet = zb.PlayerIDToServer{
-        .protocol_version = 0x07,
+        .protocol_version = @backingInt(mode),
         .username = padded_string(username),
         .key = padded_string(key),
         .extension = 0,
@@ -72,12 +87,34 @@ pub fn send_set_block_to_server(writer: *Writer, x: u16, y: u16, z: u16, mode: u
     try packet.write(writer);
 }
 
-pub fn send_player_id_to_client(writer: *Writer, server_name: *const [64]u8, server_motd: *const [64]u8, is_op: bool) !void {
+pub fn send_select_slot_to_server(writer: *Writer, slot: u8) !void {
+    assert(slot < 9);
+    var packet = st.SelectSlotToServer{
+        .slot = slot,
+    };
+    try packet.write(writer);
+}
+
+pub fn send_player_id_to_client(writer: *Writer, mode: GameMode, server_name: *const [64]u8, server_motd: *const [64]u8, is_op: bool) !void {
     var packet = zb.PlayerIDToClient{
-        .protocol_version = 0x07,
+        .protocol_version = @backingInt(mode),
         .server_name = server_name.*,
         .server_motd = server_motd.*,
         .user_type = if (is_op) .op else .normal,
+    };
+    try packet.write(writer);
+}
+
+pub fn send_player_inventory_to_client(writer: *Writer, inventory: st.Inventory) !void {
+    var packet = st.PlayerInventory{
+        .inventory = inventory,
+    };
+    try packet.write(writer);
+}
+
+pub fn send_player_data_to_client(writer: *Writer, stats: st.PlayerStats) !void {
+    var packet = st.PlayerData{
+        .stats = stats,
     };
     try packet.write(writer);
 }

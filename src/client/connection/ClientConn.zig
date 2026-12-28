@@ -2,8 +2,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const zb = @import("protocol");
 const core = @import("core");
+const zb_st = core.zb_st;
 const proto = core.protocol;
 const Block = core.blocks.Block;
+const GameMode = core.GameMode;
 
 const World = core.World;
 const WorldRenderer = @import("../world/world.zig");
@@ -16,14 +18,26 @@ const log = std.log.scoped(.client_conn);
 
 const ClientConn = @This();
 
+const ProtocolDispatcher = union(GameMode) {
+    classic: zb.Protocol,
+    survival_test: zb_st.Protocol,
+
+    fn handle_packet(self: *ProtocolDispatcher, buffer: []u8, id: u32) anyerror!void {
+        switch (self.*) {
+            inline else => |*p| try p.handle_packet(buffer, id),
+        }
+    }
+};
+
 reader: *std.Io.Reader,
 writer: *std.Io.Writer,
-protocol: zb.Protocol,
+game_mode: GameMode,
+protocol: ProtocolDispatcher,
 
-// Network thread publishes whole poses; only the game thread consumes them.
-correction: core.Server.Client.AtomicPlayerPose,
-correction_serial: std.atomic.Value(u32),
-consumed_serial: u32,
+// Network thread publishes snapshots; only the game thread consumes them.
+correction: core.AtomicSnapshotType(Pose),
+survival_data: core.AtomicSnapshotType(zb_st.PlayerStats),
+survival_inventory: core.AtomicSnapshotType(zb_st.Inventory),
 quit_requested: bool,
 /// False when sharing World.provider with an embedded local server so edits already applied authoritatively are not re-applied out of order.
 apply_block_changes: bool,
@@ -34,40 +48,90 @@ chat: ?*Chat,
 
 buffer: [1028]u8,
 
-pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer) void {
+pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer, game_mode: GameMode) void {
     self.reader = reader;
     self.writer = writer;
-    self.correction = .init(@bitCast(@as(u64, 0)));
-    self.correction_serial = .init(0);
-    self.consumed_serial = 0;
+    self.game_mode = game_mode;
+    self.correction = .{};
+    self.survival_data = .{};
+    self.survival_inventory = .{};
     self.quit_requested = false;
     self.apply_block_changes = true;
     self.world_renderer = null;
     self.player_list = null;
     self.chat = null;
-    self.protocol = zb.Protocol.init(.server, .Connected, self);
-    self.protocol.handles = .{
-        .onPlayerIDToClient = on_player_id,
-        .onLevelInitialize = on_level_initialize,
-        .onLevelDataChunk = on_level_data_chunk,
-        .onLevelFinalize = on_level_finalize,
-        .onSpawnPlayer = on_spawn,
-        .onSetPositionOrientation = on_position,
-        .onMessage = on_message,
-        .onSetBlockToClient = on_block_change,
-        .onDespawnPlayer = on_despawn,
-        .onDisconnectPlayer = on_disconnect,
-    };
+
+    switch (game_mode) {
+        inline else => |mode| {
+            const Mod = if (mode == .classic) zb else zb_st;
+            var proto_inst = Mod.Protocol.init(.server, .Connected, self);
+            proto_inst.handles.onPlayerIDToClient = struct {
+                fn call(_: *anyopaque, event: Mod.PlayerIDToClient) !void {
+                    on_player_id(event.protocol_version, &event.server_name, &event.server_motd);
+                }
+            }.call;
+            proto_inst.handles.onLevelInitialize = struct {
+                fn call(_: *anyopaque, _: Mod.LevelInitialize) !void {
+                    log.info("LevelInitialize", .{});
+                }
+            }.call;
+            proto_inst.handles.onLevelDataChunk = struct {
+                fn call(_: *anyopaque, event: Mod.LevelDataChunk) !void {
+                    log.info("LevelDataChunk: {d} bytes, {d}%", .{ event.length, event.percent });
+                }
+            }.call;
+            proto_inst.handles.onLevelFinalize = struct {
+                fn call(_: *anyopaque, event: Mod.LevelFinalize) !void {
+                    log.info("LevelFinalize: {d}x{d}x{d}", .{ event.x, event.y, event.z });
+                }
+            }.call;
+            proto_inst.handles.onSpawnPlayer = struct {
+                fn call(ctx: *anyopaque, event: Mod.SpawnPlayer) !void {
+                    on_spawn(ctx, event.pid, &event.name, event.x, event.y, event.z, event.yaw, event.pitch);
+                }
+            }.call;
+            proto_inst.handles.onSetPositionOrientation = struct {
+                fn call(ctx: *anyopaque, event: Mod.SetPositionOrientation) !void {
+                    on_position(ctx, event.pid, event.x, event.y, event.z, event.yaw, event.pitch);
+                }
+            }.call;
+            proto_inst.handles.onMessage = struct {
+                fn call(ctx: *anyopaque, event: Mod.Message) !void {
+                    on_message(ctx, event.pid, &event.message);
+                }
+            }.call;
+            proto_inst.handles.onSetBlockToClient = struct {
+                fn call(ctx: *anyopaque, event: Mod.SetBlockToClient) !void {
+                    on_block_change(ctx, event.x, event.y, event.z, event.block);
+                }
+            }.call;
+            proto_inst.handles.onDespawnPlayer = struct {
+                fn call(ctx: *anyopaque, event: Mod.DespawnPlayer) !void {
+                    on_despawn(ctx, event.pid);
+                }
+            }.call;
+            proto_inst.handles.onDisconnectPlayer = struct {
+                fn call(ctx: *anyopaque, event: Mod.DisconnectPlayer) !void {
+                    on_disconnect(ctx, &event.reason);
+                }
+            }.call;
+            if (mode == .survival_test) {
+                proto_inst.handles.onPlayerData = on_player_data;
+                proto_inst.handles.onPlayerInventory = on_player_inventory;
+            }
+            self.protocol = @unionInit(ProtocolDispatcher, @tagName(mode), proto_inst);
+        },
+    }
 }
 
 pub fn join(self: *ClientConn, username: []const u8, key: []const u8) !void {
-    try proto.send_player_id_to_server(self.writer, username, key);
+    try proto.send_player_id_to_server(self.writer, self.game_mode, username, key);
     try self.writer.flush();
 }
 
 fn process_packet(self: *ClientConn) !void {
     const packet_id = try self.reader.peekByte();
-    const len = proto.packet_length_to_client(packet_id) catch |err| {
+    const len = proto.packet_length_to_client(self.game_mode, packet_id) catch |err| {
         log.err("unknown packet id 0x{x:0>2}: {}", .{ packet_id, err });
         return err;
     };
@@ -98,84 +162,82 @@ pub fn read_loop(self: *ClientConn, connected: *std.atomic.Value(bool)) void {
     }
 }
 
-fn on_player_id(_: *anyopaque, event: zb.PlayerIDToClient) !void {
-    log.info("PlayerID: version={d}", .{event.protocol_version});
-    log.info("  name={s}", .{&event.server_name});
-    log.info("  motd={s}", .{&event.server_motd});
+fn on_player_id(version: u8, server_name: *const [64]u8, server_motd: *const [64]u8) void {
+    log.info("PlayerID: version={d}", .{version});
+    log.info("  name={s}", .{server_name});
+    log.info("  motd={s}", .{server_motd});
 }
 
-fn on_level_initialize(_: *anyopaque, _: zb.LevelInitialize) !void {
-    log.info("LevelInitialize", .{});
-}
-
-fn on_level_data_chunk(_: *anyopaque, event: zb.LevelDataChunk) !void {
-    log.info("LevelDataChunk: {d} bytes, {d}%", .{ event.length, event.percent });
-}
-
-fn on_level_finalize(_: *anyopaque, event: zb.LevelFinalize) !void {
-    log.info("LevelFinalize: {d}x{d}x{d}", .{ event.x, event.y, event.z });
-}
-
-fn on_spawn(ctx: *anyopaque, event: zb.SpawnPlayer) !void {
+fn on_spawn(ctx: *anyopaque, pid: i8, name: *const [64]u8, x: u16, y: u16, z: u16, yaw: u8, pitch: u8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    log.info("SpawnPlayer: pid={d} pos=({d},{d},{d})", .{ event.pid, event.x, event.y, event.z });
-    if (event.pid == -1) {
-        self.publish_position(.{ .x = event.x, .y = event.y, .z = event.z, .yaw = event.yaw, .pitch = event.pitch });
+    log.info("SpawnPlayer: pid={d} pos=({d},{d},{d})", .{ pid, x, y, z });
+    if (pid == -1) {
+        self.correction.store(.{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch });
         return;
     }
-    if (self.player_list) |pl| pl.spawn(event.pid, &event.name, event.x, event.y, event.z, event.yaw, event.pitch);
+    if (self.player_list) |pl| pl.spawn(pid, name, x, y, z, yaw, pitch);
 }
 
-fn on_position(ctx: *anyopaque, event: zb.SetPositionOrientation) !void {
+fn on_position(ctx: *anyopaque, pid: i8, x: u16, y: u16, z: u16, yaw: u8, pitch: u8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    if (event.pid == -1) {
-        self.publish_position(.{ .x = event.x, .y = event.y, .z = event.z, .yaw = event.yaw, .pitch = event.pitch });
+    if (pid == -1) {
+        self.correction.store(.{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch });
         return;
     }
-    if (self.player_list) |pl| pl.update_position(event.pid, event.x, event.y, event.z, event.yaw, event.pitch);
-}
-
-fn publish_position(self: *ClientConn, pose: Pose) void {
-    self.correction.store(pose);
-    _ = self.correction_serial.fetchAdd(1, .release);
+    if (self.player_list) |pl| pl.update_position(pid, x, y, z, yaw, pitch);
 }
 
 pub fn take_position(self: *ClientConn) ?Pose {
-    const serial = self.correction_serial.load(.acquire);
-    if (serial == self.consumed_serial) return null;
-    self.consumed_serial = serial;
-    return self.correction.load();
+    return self.correction.take();
 }
 
-fn on_message(ctx: *anyopaque, event: zb.Message) !void {
+pub fn take_survival_data(self: *ClientConn) ?zb_st.PlayerStats {
+    return self.survival_data.take();
+}
+
+pub fn take_survival_inventory(self: *ClientConn) ?zb_st.Inventory {
+    return self.survival_inventory.take();
+}
+
+fn on_player_data(ctx: *anyopaque, event: zb_st.PlayerData) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    log.info("Message: pid={d} {s}", .{ event.pid, &event.message });
-    if (self.chat) |ch| ch.receive(&event.message);
+    self.survival_data.store(event.stats);
 }
 
-fn on_block_change(ctx: *anyopaque, event: zb.SetBlockToClient) !void {
+fn on_player_inventory(ctx: *anyopaque, event: zb_st.PlayerInventory) !void {
+    const self: *ClientConn = @ptrCast(@alignCast(ctx));
+    self.survival_inventory.store(event.inventory);
+}
+
+fn on_message(ctx: *anyopaque, pid: i8, message: *const [64]u8) void {
+    const self: *ClientConn = @ptrCast(@alignCast(ctx));
+    log.info("Message: pid={d} {s}", .{ pid, message });
+    if (self.chat) |ch| ch.receive(message);
+}
+
+fn on_block_change(ctx: *anyopaque, x: u16, y: u16, z: u16, raw_block: u8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     const wr = self.world_renderer orelse return;
-    const block: Block = @fromBackingInt(@intCast(event.block));
+    const block: Block = @fromBackingInt(@intCast(raw_block));
     if (self.apply_block_changes) {
         World.lock_world();
-        World.provider.apply_block(event.x, event.y, event.z, block);
+        World.provider.apply_block(x, y, z, block);
         World.unlock_world();
     }
 
-    const cx: i32 = @intCast(event.x >> 4);
-    const cz: i32 = @intCast(event.z >> 4);
-    const sy: i32 = @intCast(event.y >> 4);
-    const lx: u16 = event.x & 0xF;
-    const ly: u16 = event.y & 0xF;
-    const lz: u16 = event.z & 0xF;
+    const cx: i32 = @intCast(x >> 4);
+    const cz: i32 = @intCast(z >> 4);
+    const sy: i32 = @intCast(y >> 4);
+    const lx: u16 = x & 0xF;
+    const ly: u16 = y & 0xF;
+    const lz: u16 = z & 0xF;
     wr.mark_block_change_dirty(cx, sy, cz, lx, ly, lz, block.is_air());
     // Sunlight changes invalidate the column down to the next opaque block.
-    if (event.y > 0) {
+    if (y > 0) {
         World.lock_world_shared();
         defer World.unlock_world_shared();
 
-        var walk_y: u16 = event.y - 1;
+        var walk_y: u16 = y - 1;
         while (true) {
             const walk_sy: i32 = @intCast(walk_y >> 4);
             wr.mark_section_dirty(cx, walk_sy, cz);
@@ -183,23 +245,23 @@ fn on_block_change(ctx: *anyopaque, event: zb.SetBlockToClient) !void {
             if (lx == 15) wr.mark_section_dirty(cx + 1, walk_sy, cz);
             if (lz == 0) wr.mark_section_dirty(cx, walk_sy, cz - 1);
             if (lz == 15) wr.mark_section_dirty(cx, walk_sy, cz + 1);
-            if (!World.provider.get_block(event.x, walk_y, event.z).light_passes()) break;
+            if (!World.provider.get_block(x, walk_y, z).light_passes()) break;
             if (walk_y == 0) break;
             walk_y -= 1;
         }
     }
 }
 
-fn on_despawn(ctx: *anyopaque, event: zb.DespawnPlayer) !void {
+fn on_despawn(ctx: *anyopaque, pid: i8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    log.info("Despawn: pid={d}", .{event.pid});
-    if (self.player_list) |pl| pl.despawn(event.pid);
+    log.info("Despawn: pid={d}", .{pid});
+    if (self.player_list) |pl| pl.despawn(pid);
 }
 
-fn on_disconnect(ctx: *anyopaque, event: zb.DisconnectPlayer) !void {
+fn on_disconnect(ctx: *anyopaque, reason: *const [64]u8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    log.info("Disconnect: {s}", .{&event.reason});
-    const trimmed = std.mem.trimEnd(u8, &event.reason, " ");
+    log.info("Disconnect: {s}", .{reason});
+    const trimmed = std.mem.trimEnd(u8, reason, " ");
     Session.set_disconnect_reason(trimmed);
     self.quit_requested = true;
 }

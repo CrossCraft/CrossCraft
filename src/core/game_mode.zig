@@ -32,9 +32,9 @@ pub const SurvivalState = struct {
     }
 };
 
-pub const GameMode = enum {
-    classic,
-    survival_test,
+pub const GameMode = enum(u8) {
+    classic = 0x07,
+    survival_test = 0x08,
 
     pub fn label(self: GameMode) []const u8 {
         return switch (self) {

@@ -88,7 +88,6 @@ inventory_blocks: [core.blocks.InventorySlots]core.blocks.Block,
 player_list: PlayerList,
 chat: Chat,
 game_mode: World.GameMode,
-synced_survival: ?World.SurvivalState,
 social_mode: bool,
 mp_fly_unlocked: bool,
 selection: SelectionOutline,
@@ -123,9 +122,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
-    const survival = World.provider.meta_const().survival;
     self.game_mode = World.game_mode();
-    self.synced_survival = survival;
     const gameplay_set = try bindings.init(&engine.input);
     try engine.input.push_context(&.{
         .name = "gameplay",
@@ -144,7 +141,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                 &self.fake_conn.connected,
             ) orelse return error.ServerFull;
 
-            self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer);
+            self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer, self.game_mode);
             self.conn.apply_block_changes = false;
 
             try self.conn.join(Session.username(), "");
@@ -159,7 +156,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             defer caps.networking.end_connect_setup();
 
             // LoadState consumed the handshake through LevelFinalize.
-            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface);
+            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface, .classic);
             Session.mp_connected.store(true, .release);
 
             // Install recipients before the read loop can dispatch their packets.
@@ -194,7 +191,6 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             @as(f32, @floatFromInt(pose.z)) / 32.0,
             player_writer,
             self.game_mode,
-            survival,
         );
         self.player.apply_server_position(pose);
     } else {
@@ -208,9 +204,10 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             @as(f32, @floatFromInt(dims.depth / 2)),
             player_writer,
             self.game_mode,
-            survival,
         );
     }
+    if (self.conn.take_survival_data()) |stats| self.player.apply_survival_data(stats);
+    if (self.conn.take_survival_inventory()) |inv| self.player.apply_survival_inventory(inv);
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
 
     const render_alloc = engine.allocator(.render);
@@ -400,7 +397,6 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.pause_batcher.deinit();
     self.font_batcher.deinit();
     self.world.deinit();
-    self.sync_survival();
 
     // Keep compression alive until the final singleplayer save completes.
     switch (Session.mode) {
@@ -420,7 +416,6 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
-        self.sync_survival();
         Server.tick();
         if (comptime caps.networking.multiplayer) {
             self.lan.tick();
@@ -429,19 +424,6 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     }
     ResourcePack.tick_animations();
     send_player_position(&self.player);
-}
-
-fn sync_survival(self: *@This()) void {
-    if (self.game_mode != .survival_test or Session.mode != .singleplayer) return;
-    const next = self.player.survival orelse return;
-    if (self.synced_survival) |prev| {
-        if (std.meta.eql(prev, next)) return;
-    }
-    World.lock_world();
-    defer World.unlock_world();
-
-    World.provider.meta().survival = next;
-    self.synced_survival = next;
 }
 
 fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
@@ -513,7 +495,7 @@ fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInpu
         .back => close_pause(self, engine),
         .options => enter_pause_options(self),
         .toggle_lan => toggle_lan(self, engine),
-        .save => save_pause_world(self),
+        .save => save_pause_world(),
         .dump_world => enter_pause_dump_world(self),
         .quit => {
             self.paused = false;
@@ -652,7 +634,6 @@ fn try_dump_world(self: *@This()) bool {
         log.warn("invalid world dump name: {}", .{err});
         return false;
     };
-    self.sync_survival();
     const metadata_name = std.mem.trim(u8, self.dump_world_name_slice(), " ");
     World.dump_named(result.path, metadata_name) catch |err| {
         log.err("failed to dump world: {}", .{err});
@@ -747,8 +728,7 @@ fn toggle_lan(self: *@This(), engine: *Engine) void {
     close_pause(self, engine);
 }
 
-fn save_pause_world(self: *@This()) void {
-    self.sync_survival();
+fn save_pause_world() void {
     World.save();
     if (comptime caps.saves.download) {
         World.wait_for_save();
@@ -851,6 +831,8 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     var self = Util.ctx_to_self(@This(), ctx);
 
     if (self.conn.take_position()) |pose| self.player.apply_server_position(pose);
+    if (self.conn.take_survival_data()) |stats| self.player.apply_survival_data(stats);
+    if (self.conn.take_survival_inventory()) |inv| self.player.apply_survival_inventory(inv);
 
     // Controller Select/Back toggles the social overlay (player list + chat
     // cursor). Keyboard Tab still uses the Classic hold-to-show player list.
@@ -984,6 +966,10 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         if (self.player.selected_slot != self.prev_selected_slot) {
             self.prev_selected_slot = self.player.selected_slot;
             self.hotbar_tooltip_timer = 2.0;
+            if (self.game_mode == .survival_test) {
+                proto.send_select_slot_to_server(self.player.writer, self.player.selected_slot) catch {};
+                self.player.writer.flush() catch {};
+            }
         } else if (self.hotbar_tooltip_timer > 0) {
             self.hotbar_tooltip_timer -= dt;
             if (self.hotbar_tooltip_timer < 0) self.hotbar_tooltip_timer = 0;
@@ -1111,7 +1097,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
             var tooltip_y: i16 = -26 - hud_y_shift;
             if (self.game_mode == .survival_test) {
                 const bubbles = if (self.player.survival) |s|
-                    self.player.was_underwater or s.data.air < World.SurvivalState.max_air
+                    self.player.is_underwater() or s.data.air < World.SurvivalState.max_air
                 else
                     false;
                 tooltip_y = if (bubbles) -46 - hud_y_shift else -36 - hud_y_shift;

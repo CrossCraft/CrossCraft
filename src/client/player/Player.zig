@@ -264,8 +264,6 @@ bob_amount: f32,
 bob_amount_prev: f32,
 
 survival: ?World.SurvivalState,
-air_timer: f32,
-was_underwater: bool,
 
 pub fn init(
     self: *Player,
@@ -274,17 +272,10 @@ pub fn init(
     z: f32,
     writer: *std.Io.Writer,
     game_mode: World.GameMode,
-    survival: ?World.SurvivalState,
 ) !void {
     const feet_y = y - collision.EyeHeight;
-    var state: ?World.SurvivalState = if (game_mode == .survival_test) survival orelse .{} else null;
-    var initial_hotbar = DefaultHotbar;
-    if (state) |*s| {
-        s.sanitize();
-        for (s.inventory.slots, 0..) |slot, i| {
-            initial_hotbar[i] = @fromBackingInt(slot.block);
-        }
-    }
+    const state: ?World.SurvivalState = if (game_mode == .survival_test) .{} else null;
+    const initial_hotbar: [HotbarSlots]Block = if (game_mode == .survival_test) @splat(.air) else DefaultHotbar;
     self.* = .{
         .camera = Camera.init(x, y, z),
         .pos_x = x,
@@ -347,9 +338,26 @@ pub fn init(
         .bob_amount = 0,
         .bob_amount_prev = 0,
         .survival = state,
-        .air_timer = 0,
-        .was_underwater = false,
     };
+}
+
+pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
+    const survival = &(self.survival orelse return);
+    survival.data = stats;
+    survival.sanitize();
+}
+
+pub fn apply_survival_inventory(self: *Player, inventory: core.zb_st.Inventory) void {
+    const survival = &(self.survival orelse return);
+    survival.inventory = inventory;
+    survival.sanitize();
+    for (survival.inventory.slots, 0..) |slot, i| {
+        self.hotbar[i] = @fromBackingInt(slot.block);
+    }
+}
+
+pub fn is_underwater(self: *const Player) bool {
+    return collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
 }
 
 /// Called by the game thread, never the network reader.
@@ -374,10 +382,6 @@ pub fn apply_server_position(self: *Player, pose: core.Server.Client.PlayerPose)
     self.hit_horizontal = false;
     self.can_liquid_jump = false;
     self.on_ground = collision.on_ground(self.pos_x, self.pos_y, self.pos_z);
-    if (self.survival != null) {
-        self.was_underwater = collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
-        self.air_timer = 0;
-    }
 }
 
 pub fn consume_fly_tap_event(self: *Player) ?FlyTapEvent {
@@ -470,32 +474,6 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     }
 
     self.sync_camera();
-
-    if (self.survival) |*survival| {
-        const air = &survival.data.air;
-        const frame_dt = Math.min(dt, MaxFrameDt);
-        const underwater = collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
-        if (underwater != self.was_underwater) {
-            self.air_timer = 0;
-            self.was_underwater = underwater;
-        }
-        if (underwater) {
-            if (air.* == 0) {
-                self.air_timer = 0;
-            } else {
-                self.air_timer += frame_dt;
-                const drain_step: f32 = 15.0 / @as(f32, @floatFromInt(World.SurvivalState.max_air));
-                while (self.air_timer >= drain_step and air.* > 0) {
-                    self.air_timer -= drain_step;
-                    air.* -= 1;
-                }
-                if (air.* == 0) self.air_timer = 0;
-            }
-        } else {
-            air.* = World.SurvivalState.max_air;
-            self.air_timer = 0;
-        }
-    }
 
     self.selected = self.raycast_block(Reach);
 }
@@ -1200,7 +1178,7 @@ pub fn draw_ui_into(
                 }
             }
             const air = survival.data.air;
-            if (self.was_underwater or air < World.SurvivalState.max_air) {
+            if (self.is_underwater() or air < World.SurvivalState.max_air) {
                 var bubble_i: i16 = 0;
                 while (bubble_i < StatusIconCount) : (bubble_i += 1) {
                     const full_at: u8 = @intCast((bubble_i + 1) * 2);

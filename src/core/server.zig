@@ -472,13 +472,14 @@ pub const LoginAdmission = union(enum) {
 /// Parse and validate the one fixed-size frame that must arrive before a
 /// remote peer is allowed to consume a game-player slot.
 pub fn parse_login_frame(frame: []const u8) !LoginRequest {
+    const mode = world.game_mode();
     if (frame.len == 0 or frame[0] != 0x00) return error.InvalidLoginPacket;
-    const expected = protocol.packet_length_to_server(frame[0]) catch return error.InvalidLoginPacket;
+    const expected = protocol.packet_length_to_server(mode, frame[0]) catch return error.InvalidLoginPacket;
     if (frame.len != expected) return error.InvalidLoginPacket;
 
     var reader = std.Io.Reader.fixed(frame[1..]);
     const packet = try zb.PlayerIDToServer.read(&reader);
-    if (packet.protocol_version != 0x07) return error.UnsupportedProtocolVersion;
+    if (packet.protocol_version != @backingInt(mode)) return error.UnsupportedProtocolVersion;
 
     const request: LoginRequest = .{ .protocol_version = packet.protocol_version, .username = packet.username, .key = packet.key };
     _ = try Client.login_name(request);
@@ -499,7 +500,8 @@ pub fn admit_login(
     requires_auth: bool,
     request: LoginRequest,
 ) LoginAdmission {
-    if (request.protocol_version != 0x07) return .{ .rejected = "Unsupported protocol version!" };
+    const mode = world.game_mode();
+    if (request.protocol_version != @backingInt(mode)) return .{ .rejected = "Unsupported protocol version!" };
 
     lock_roster();
     defer unlock_roster();
@@ -525,6 +527,7 @@ pub fn admit_login(
         .authenticated = .init(!requires_auth),
         .name = name.value,
         .name_len = name.len,
+        .game_mode = mode,
     };
     const ip_n = Math.min(ip.len, client.ip.len);
     @memcpy(client.ip[0..ip_n], ip[0..ip_n]);
@@ -539,6 +542,7 @@ pub fn local_join(reader: *std.Io.Reader, writer: *std.Io.Writer, connected: *bo
         .connected = connected,
         .local = true,
         .is_op = .init(true),
+        .game_mode = world.game_mode(),
     };
 
     lock_roster();
@@ -728,6 +732,49 @@ var tick_counter: u32 = 0;
 pub fn tick() void {
     world.lock_world();
     _ = world.tick(block_change_sink);
+    if (world.game_mode() == .survival_test) {
+        const dims = world.provider.dims();
+        lock_roster_shared();
+        defer unlock_roster_shared();
+
+        for (0..MaxPlayers) |i| {
+            const client = &(players.items[i] orelse continue);
+            if (!client.initialized or !client.authenticated.load(.acquire)) continue;
+            const survival = &(client.survival orelse continue);
+            const pose = client.pose.load();
+            const bx: u16 = pose.x >> 5;
+            const by: u16 = pose.y >> 5;
+            const bz: u16 = pose.z >> 5;
+            const underwater = bx < dims.length and by < dims.height and bz < dims.depth and
+                world.provider.get_block(bx, by, bz).is_water();
+
+            var changed = false;
+            if (underwater) {
+                if (survival.data.air > 0) {
+                    client.air_ticks += 1;
+                    // 15s total / 20 half-bubbles at 20 TPS = 15 ticks per step.
+                    if (client.air_ticks >= 15) {
+                        client.air_ticks = 0;
+                        survival.data.air -= 1;
+                        changed = true;
+                    }
+                } else {
+                    client.air_ticks = 0;
+                }
+            } else {
+                client.air_ticks = 0;
+                if (survival.data.air < world.SurvivalState.max_air) {
+                    survival.data.air = world.SurvivalState.max_air;
+                    changed = true;
+                }
+            }
+
+            if (changed) {
+                if (client.local) world.provider.meta().survival = survival.*;
+                client.send_player_data(survival.data) catch {};
+            }
+        }
+    }
     world.unlock_world();
 
     broadcast_player_positions();

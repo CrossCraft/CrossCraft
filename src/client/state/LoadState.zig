@@ -307,7 +307,7 @@ fn connect_inner(task: *LoadTask) !void {
         caps.networking.configure_stream(stream);
 
         var handshake_disconnected = false;
-        proto.send_player_id_to_server(&Session.mp_writer.interface, join_username, join_key) catch |err| {
+        proto.send_player_id_to_server(&Session.mp_writer.interface, .classic, join_username, join_key) catch |err| {
             capture_disconnect_after_write_failed(reader);
             if (Session.disconnect_reason().len == 0) return err;
             handshake_disconnected = true;
@@ -323,7 +323,7 @@ fn connect_inner(task: *LoadTask) !void {
         if (!handshake_disconnected) {
             while (true) {
                 const packet_id = try reader.peekByte();
-                const len = proto.packet_length_to_client(packet_id) catch |err| {
+                const len = proto.packet_length_to_client(.classic, packet_id) catch |err| {
                     log.err("handshake got unknown packet 0x{x:0>2}: {}", .{ packet_id, err });
                     return err;
                 };
@@ -462,7 +462,7 @@ fn capture_disconnect_after_write_failed(reader: *std.Io.Reader) void {
 fn capture_disconnect_packet(reader: *std.Io.Reader) !void {
     const packet_id = try reader.peekByte();
     if (packet_id != 0x0E) return error.NotDisconnectPacket;
-    const len = try proto.packet_length_to_client(packet_id);
+    const len = try proto.packet_length_to_client(.classic, packet_id);
     const buf = try reader.peek(len);
     capture_disconnect_reason(buf);
     reader.toss(len);

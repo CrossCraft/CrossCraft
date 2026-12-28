@@ -1,8 +1,11 @@
 const std = @import("std");
 const caps = @import("capabilities");
 const zb = @import("protocol");
-const Protocol = zb.Protocol;
+const st = @import("survival_protocol");
 const blocks = @import("blocks.zig");
+const gm = @import("game_mode.zig");
+const GameMode = gm.GameMode;
+const SurvivalState = gm.SurvivalState;
 const world = @import("world.zig");
 const proto = @import("protocol.zig");
 
@@ -10,6 +13,7 @@ const Server = @import("server.zig");
 const Host = @import("host.zig");
 const compress_worker = @import("compress_worker.zig");
 const outbound_queue = @import("outbound_queue.zig");
+const AtomicSnapshotType = @import("atomic_snapshot.zig").AtomicSnapshotType;
 const Math = @import("math");
 const OutboundQueue = outbound_queue.OutboundQueue;
 const Message = proto.Message;
@@ -50,6 +54,17 @@ const CatchupMode = enum(u8) {
     direct,
 };
 
+const ProtocolDispatcher = union(GameMode) {
+    classic: zb.Protocol,
+    survival_test: st.Protocol,
+
+    fn handle_packet(self: *ProtocolDispatcher, buffer: []u8, id: u32) anyerror!void {
+        switch (self.*) {
+            inline else => |*p| try p.handle_packet(buffer, id),
+        }
+    }
+};
+
 pub const PlayerPose = packed struct(u64) {
     x: u16,
     y: u16,
@@ -58,49 +73,7 @@ pub const PlayerPose = packed struct(u64) {
     pitch: u8,
 };
 
-/// Cross-platform whole-pose publication. PSP/MIPS cannot issue 64-bit atomic
-/// operations, so a sequence counter brackets two 32-bit atomic words. There
-/// is one pose writer per client; readers retry if they overlap that writer.
-pub const AtomicPlayerPose = struct {
-    sequence: std.atomic.Value(u32),
-    low: std.atomic.Value(u32),
-    high: std.atomic.Value(u32),
-
-    pub fn init(pose: PlayerPose) AtomicPlayerPose {
-        const bits: u64 = @bitCast(pose);
-        return .{
-            .sequence = .init(0),
-            .low = .init(@truncate(bits)),
-            .high = .init(@truncate(bits >> 32)),
-        };
-    }
-
-    pub fn store(self: *AtomicPlayerPose, pose: PlayerPose) void {
-        const bits: u64 = @bitCast(pose);
-        const previous = self.sequence.fetchAdd(1, .acq_rel);
-        assert(previous & 1 == 0); // Only one writer may publish a pose.
-        self.low.store(@truncate(bits), .monotonic);
-        self.high.store(@truncate(bits >> 32), .monotonic);
-        _ = self.sequence.fetchAdd(1, .release);
-    }
-
-    pub fn load(self: *const AtomicPlayerPose) PlayerPose {
-        while (true) {
-            const before = self.sequence.load(.acquire);
-            if (before & 1 != 0) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            const low = self.low.load(.monotonic);
-            const high = self.high.load(.monotonic);
-            const after = self.sequence.load(.acquire);
-            if (before == after) {
-                const bits = @as(u64, high) << 32 | low;
-                return @bitCast(bits);
-            }
-        }
-    }
-};
+pub const AtomicPlayerPose = AtomicSnapshotType(PlayerPose);
 
 /// Validated before an unauthenticated socket can acquire a player slot.
 pub const LoginRequest = struct {
@@ -116,7 +89,7 @@ pub const LoginName = struct {
 
 id: i8 = -1,
 generation: u32 = 0,
-pose: AtomicPlayerPose = .init(@bitCast(@as(u64, 0))),
+pose: AtomicPlayerPose = .{},
 /// Bumped on every teleport. Queued position reports carry the serial they
 /// were captured with; the ordered context drops reports that predate the
 /// latest teleport instead of trusting an acknowledgement packet.
@@ -148,7 +121,11 @@ auth_failures: u8 = 0,
 auth_source: ?u8 = null,
 catchup_mode: std.atomic.Value(CatchupMode) = .init(.none),
 ip: [ip_str_len:0]u8 = @splat(0),
-protocol: Protocol = undefined,
+game_mode: GameMode = .classic,
+survival: ?SurvivalState = null,
+selected_slot: u8 = 0,
+air_ticks: u8 = 0,
+protocol: ProtocolDispatcher = undefined,
 
 buffer: [1024]u8 = undefined,
 
@@ -307,11 +284,12 @@ pub fn authenticate(self: *Client, is_op: bool) bool {
     return true;
 }
 
-fn packet_allowed(phase: ConnectionPhase, packet_id: u8) bool {
+fn packet_allowed(phase: ConnectionPhase, mode: GameMode, packet_id: u8) bool {
     return switch (phase) {
         .awaiting_login => packet_id == 0x00,
         .active => switch (packet_id) {
             0x05, 0x08, 0x0D => true,
+            0x18, 0x19, 0x1A, 0x1B, 0x1C => mode == .survival_test,
             else => false,
         },
         .handshaking, .closing => false,
@@ -333,13 +311,13 @@ fn process_packet(self: *Client, reader: *std.Io.Reader) !bool {
     if (!self.accepts_packets()) return false;
 
     const packet_id = try reader.peekByte();
-    if (!packet_allowed(self.phase.load(.acquire), packet_id)) {
+    if (!packet_allowed(self.phase.load(.acquire), self.game_mode, packet_id)) {
         self.reject_protocol("Protocol state violation");
         return false;
     }
 
     if (!self.check_auth_deadline() and self.phase.load(.acquire) == .closing) return false;
-    const len = try proto.packet_length_to_server(packet_id);
+    const len = try proto.packet_length_to_server(self.game_mode, packet_id);
     assert(len > 0 and len <= self.buffer.len);
     @memcpy(self.buffer[0..len], try reader.peek(len));
     reader.toss(len);
@@ -474,6 +452,16 @@ pub fn send_update_player_type(self: *Client, is_op: bool) !void {
     try self.send_packet(proto.send_update_player_type_to_client, .{is_op});
 }
 
+pub fn send_player_inventory(self: *Client, inventory: st.Inventory) !void {
+    assert(self.game_mode == .survival_test);
+    try self.send_packet(proto.send_player_inventory_to_client, .{inventory});
+}
+
+pub fn send_player_data(self: *Client, stats: st.PlayerStats) !void {
+    assert(self.game_mode == .survival_test);
+    try self.send_packet(proto.send_player_data_to_client, .{stats});
+}
+
 fn send_world(self: *Client) !void {
     assert(self.id >= 0);
     assert(self.local or self.out != null);
@@ -581,7 +569,7 @@ pub fn ip_slice(self: *const Client) []const u8 {
 }
 
 pub fn handshake(self: *Client) !void {
-    try self.send_packet(proto.send_player_id_to_client, .{ &Server.server_name, &Server.server_motd, self.is_op.load(.acquire) });
+    try self.send_packet(proto.send_player_id_to_client, .{ self.game_mode, &Server.server_name, &Server.server_motd, self.is_op.load(.acquire) });
 
     try self.send_world();
 
@@ -628,6 +616,22 @@ pub fn handshake(self: *Client) !void {
     const own_pose = self.pose.load();
     try self.send_packet(proto.send_position_to_client, .{ -1, own_pose.x, own_pose.y, own_pose.z, 0, 0 });
     _ = self.drain_outbound();
+
+    if (self.game_mode == .survival_test) {
+        var state: SurvivalState = if (self.local) blk: {
+            world.lock_world_shared();
+            defer world.unlock_world_shared();
+
+            break :blk world.provider.meta_const().survival orelse .{};
+        } else .{};
+        state.sanitize();
+        self.survival = state;
+        self.selected_slot = 0;
+        self.air_ticks = 0;
+        try self.send_player_inventory(state.inventory);
+        try self.send_player_data(state.data);
+        _ = self.drain_outbound();
+    }
 }
 
 fn announce_join(self: *Client) !void {
@@ -662,7 +666,7 @@ pub fn prepare_login(self: *Client, request: LoginRequest) bool {
         return false;
     }
 
-    if (request.protocol_version != 0x07) {
+    if (request.protocol_version != @backingInt(self.game_mode)) {
         self.reject_protocol("Unsupported protocol version!");
         return false;
     }
@@ -712,14 +716,8 @@ pub fn finish_login(self: *Client) !void {
     _ = self.drain_outbound();
 }
 
-fn handle_player(ctx: *anyopaque, event: zb.PlayerIDToServer) !void {
+fn handle_player(ctx: *anyopaque, request: LoginRequest) !void {
     const self = ctx_to_client(ctx);
-    const request: LoginRequest = .{
-        .protocol_version = event.protocol_version,
-        .username = event.username,
-        .key = event.key,
-    };
-
     if (!self.prepare_login(request)) return;
     try self.finish_login();
 }
@@ -904,14 +902,64 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     }
 }
 
+fn handle_select_slot(ctx: *anyopaque, event: st.SelectSlotToServer) !void {
+    const self = ctx_to_client(ctx);
+    if (!require_active(self)) return;
+    if (event.slot >= 9) return;
+    self.selected_slot = event.slot;
+}
+
 pub fn init(self: *Client) void {
-    self.protocol = Protocol.init(.client, .Connected, self);
-    self.protocol.handles = .{
-        .onPlayerIDToServer = handle_player,
-        .onPositionAndOrientationToServer = handle_position,
-        .onMessage = handle_message,
-        .onSetBlockToServer = handle_set_block,
-    };
+    switch (self.game_mode) {
+        inline else => |mode| {
+            const Mod = if (mode == .classic) zb else st;
+            var proto_inst = Mod.Protocol.init(.client, .Connected, self);
+            proto_inst.handles.onPlayerIDToServer = struct {
+                fn call(ctx: *anyopaque, event: Mod.PlayerIDToServer) !void {
+                    try handle_player(ctx, .{
+                        .protocol_version = event.protocol_version,
+                        .username = event.username,
+                        .key = event.key,
+                    });
+                }
+            }.call;
+            proto_inst.handles.onPositionAndOrientationToServer = struct {
+                fn call(ctx: *anyopaque, e: Mod.PositionAndOrientationToServer) !void {
+                    try handle_position(ctx, .{
+                        .pid = e.pid,
+                        .x = e.x,
+                        .y = e.y,
+                        .z = e.z,
+                        .yaw = e.yaw,
+                        .pitch = e.pitch,
+                    });
+                }
+            }.call;
+            proto_inst.handles.onMessage = struct {
+                fn call(ctx: *anyopaque, event: Mod.Message) !void {
+                    try handle_message(ctx, .{
+                        .pid = event.pid,
+                        .message = event.message,
+                    });
+                }
+            }.call;
+            proto_inst.handles.onSetBlockToServer = struct {
+                fn call(ctx: *anyopaque, event: Mod.SetBlockToServer) !void {
+                    try handle_set_block(ctx, .{
+                        .x = event.x,
+                        .y = event.y,
+                        .z = event.z,
+                        .mode = event.mode,
+                        .block = event.block,
+                    });
+                }
+            }.call;
+            if (mode == .survival_test) {
+                proto_inst.handles.onSelectSlotToServer = handle_select_slot;
+            }
+            self.protocol = @unionInit(ProtocolDispatcher, @tagName(mode), proto_inst);
+        },
+    }
 }
 
 /// Process one buffered singleplayer packet without blocking.
