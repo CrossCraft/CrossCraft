@@ -157,7 +157,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer global_engine = null;
     install_signal_handlers();
 
-    log.info("Starting server on port {d}", .{ServerPort});
+    log.info("Starting server on port {d} ({s})", .{ ServerPort, core.World.game_mode().label() });
 
     try self.tcp.start(alloc, engine.io, .{
         .port = ServerPort,
@@ -398,6 +398,7 @@ fn heartbeat_loop(self: *ServerState, engine: *Engine) std.Io.Cancelable!void {
                 .port = ServerPort,
                 .users = users,
                 .max_players = Server.MaxPlayers,
+                .game_mode = core.World.game_mode(),
                 .salt = &self.directories[index].salt,
             };
             Heartbeat.send(engine.io, &client, endpoint, request) catch |err| switch (err) {

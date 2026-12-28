@@ -156,7 +156,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             defer caps.networking.end_connect_setup();
 
             // LoadState consumed the handshake through LevelFinalize.
-            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface, .classic);
+            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface, self.game_mode);
             Session.mp_connected.store(true, .release);
 
             // Install recipients before the read loop can dispatch their packets.

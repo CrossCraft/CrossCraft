@@ -125,7 +125,7 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer, g
 }
 
 pub fn join(self: *ClientConn, username: []const u8, key: []const u8) !void {
-    try proto.send_player_id_to_server(self.writer, self.game_mode, username, key);
+    try proto.send_player_id_to_server(self.writer, self.game_mode, 0, username, key);
     try self.writer.flush();
 }
 

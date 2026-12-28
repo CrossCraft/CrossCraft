@@ -53,12 +53,18 @@ pub fn packet_length_to_client(mode: GameMode, packet_id: u8) !u16 {
     };
 }
 
-pub fn send_player_id_to_server(writer: *Writer, mode: GameMode, username: []const u8, key: []const u8) !void {
+pub fn send_player_id_to_server(
+    writer: *Writer,
+    mode: GameMode,
+    extension: u8,
+    username: []const u8,
+    key: []const u8,
+) !void {
     var packet = zb.PlayerIDToServer{
         .protocol_version = @backingInt(mode),
         .username = padded_string(username),
         .key = padded_string(key),
-        .extension = 0,
+        .extension = extension,
     };
     try packet.write(writer);
 }

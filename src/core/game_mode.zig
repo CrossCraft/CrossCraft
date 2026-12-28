@@ -36,6 +36,14 @@ pub const GameMode = enum(u8) {
     classic = 0x07,
     survival_test = 0x08,
 
+    pub fn accepts_login(self: GameMode, protocol_version: u8, extension: u8) bool {
+        return switch (self) {
+            .classic => protocol_version == @backingInt(GameMode.classic),
+            .survival_test => protocol_version == @backingInt(GameMode.survival_test) or
+                (protocol_version == @backingInt(GameMode.classic) and extension == @backingInt(GameMode.survival_test)),
+        };
+    }
+
     pub fn label(self: GameMode) []const u8 {
         return switch (self) {
             .classic => "Classic",

@@ -232,6 +232,7 @@ fn connect_inner(task: *LoadTask) !void {
     const max_world_volume: usize = if (caps.memory.stream_world) core.world_dims.max_volume else profile.max_world_volume;
     const max_compressed_bytes: usize = max_world_volume + compressed_level_framing_bytes;
     var announced: ?World.WorldDims = null;
+    var negotiated_mode: core.GameMode = .classic;
     var verified_username_buf: [AuthStore.username_max]u8 = @splat(0);
     var verified_username_len: u8 = 0;
 
@@ -306,8 +307,16 @@ fn connect_inner(task: *LoadTask) !void {
         // PSP: disable Nagle so per-tick packets hit the wire immediately.
         caps.networking.configure_stream(stream);
 
+        // negotiate by sending 0x7 with a custom extension code to negotiate survival test
+        negotiated_mode = .classic;
         var handshake_disconnected = false;
-        proto.send_player_id_to_server(&Session.mp_writer.interface, .classic, join_username, join_key) catch |err| {
+        proto.send_player_id_to_server(
+            &Session.mp_writer.interface,
+            .classic,
+            @backingInt(core.GameMode.survival_test),
+            join_username,
+            join_key,
+        ) catch |err| {
             capture_disconnect_after_write_failed(reader);
             if (Session.disconnect_reason().len == 0) return err;
             handshake_disconnected = true;
@@ -323,13 +332,17 @@ fn connect_inner(task: *LoadTask) !void {
         if (!handshake_disconnected) {
             while (true) {
                 const packet_id = try reader.peekByte();
-                const len = proto.packet_length_to_client(.classic, packet_id) catch |err| {
+                const len = proto.packet_length_to_client(negotiated_mode, packet_id) catch |err| {
                     log.err("handshake got unknown packet 0x{x:0>2}: {}", .{ packet_id, err });
                     return err;
                 };
                 const buf = try reader.peek(len);
                 switch (packet_id) {
                     0x00 => {
+                        negotiated_mode = std.enums.fromInt(core.GameMode, buf[1]) orelse {
+                            Session.set_disconnect_reason("Unsupported protocol version!");
+                            return error.UnsupportedProtocolVersion;
+                        };
                         mp_info_mutex.lockUncancelable(io);
                         @memcpy(&mp_server_name, buf[2..66]);
                         @memcpy(&mp_server_motd, buf[66..130]);
@@ -441,6 +454,9 @@ fn connect_inner(task: *LoadTask) !void {
     try World.init_empty(alloc, io, data_dir, "world.dat", dims, seed, World.default_format, storage_mode);
     var world_owned_by_load = true;
     errdefer if (world_owned_by_load) World.deinit();
+
+    World.provider.meta().game_mode = negotiated_mode;
+    World.provider.meta().survival = if (negotiated_mode == .survival_test) .{} else null;
 
     World.provider.import_yzx(alloc, &decompress.reader) catch |err| {
         log.err("level decompress failed: {}", .{err});

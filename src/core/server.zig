@@ -479,9 +479,14 @@ pub fn parse_login_frame(frame: []const u8) !LoginRequest {
 
     var reader = std.Io.Reader.fixed(frame[1..]);
     const packet = try zb.PlayerIDToServer.read(&reader);
-    if (packet.protocol_version != @backingInt(mode)) return error.UnsupportedProtocolVersion;
+    if (!mode.accepts_login(packet.protocol_version, packet.extension)) return error.UnsupportedProtocolVersion;
 
-    const request: LoginRequest = .{ .protocol_version = packet.protocol_version, .username = packet.username, .key = packet.key };
+    const request: LoginRequest = .{
+        .protocol_version = packet.protocol_version,
+        .username = packet.username,
+        .key = packet.key,
+        .extension = packet.extension,
+    };
     _ = try Client.login_name(request);
     return request;
 }
@@ -501,7 +506,7 @@ pub fn admit_login(
     request: LoginRequest,
 ) LoginAdmission {
     const mode = world.game_mode();
-    if (request.protocol_version != @backingInt(mode)) return .{ .rejected = "Unsupported protocol version!" };
+    if (!mode.accepts_login(request.protocol_version, request.extension)) return .{ .rejected = "Unsupported protocol version!" };
 
     lock_roster();
     defer unlock_roster();

@@ -80,6 +80,7 @@ pub const LoginRequest = struct {
     protocol_version: u8,
     username: [64]u8,
     key: [64]u8,
+    extension: u8 = 0,
 };
 
 pub const LoginName = struct {
@@ -666,7 +667,7 @@ pub fn prepare_login(self: *Client, request: LoginRequest) bool {
         return false;
     }
 
-    if (request.protocol_version != @backingInt(self.game_mode)) {
+    if (!self.game_mode.accepts_login(request.protocol_version, request.extension)) {
         self.reject_protocol("Unsupported protocol version!");
         return false;
     }
@@ -920,6 +921,7 @@ pub fn init(self: *Client) void {
                         .protocol_version = event.protocol_version,
                         .username = event.username,
                         .key = event.key,
+                        .extension = event.extension,
                     });
                 }
             }.call;

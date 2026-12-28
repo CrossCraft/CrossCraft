@@ -44,6 +44,7 @@ save_location: [max_save_location_len]u8 = undefined,
 save_location_len: u16 = 0,
 world_size: core.world_dims.WorldSize = .normal,
 world_height: core.world_dims.WorldHeight = .normal,
+game_mode: core.GameMode = .classic,
 save_format: core.World.SaveFormat = core.World.default_format,
 login_timeout_ms: u32 = 15_000,
 max_pending_logins: u32 = 16,
@@ -115,6 +116,11 @@ pub fn parse(content: []const u8, seed: u64) !Config {
                 log.warn("server.properties world-height '{s}' is not normal|tall; ignoring", .{value});
                 break :blk config.world_height;
             };
+        } else if (std.mem.eql(u8, key, "game-mode")) {
+            config.game_mode = core.GameMode.parse(value) orelse blk: {
+                log.warn("server.properties game-mode '{s}' is not classic|survival_test; ignoring", .{value});
+                break :blk config.game_mode;
+            };
         } else if (std.mem.eql(u8, key, "login-timeout-ms")) {
             config.login_timeout_ms = parse_clamped(value, config.login_timeout_ms, 1_000, 60_000, key);
         } else if (std.mem.eql(u8, key, "max-pending-logins")) {
@@ -168,6 +174,7 @@ pub fn core_config(self: *const Config) Server.StandaloneConfig {
             .seed = self.seed,
             .save_location = self.save_location_slice(),
             .save_format = self.save_format,
+            .game_mode = self.game_mode,
             .size = self.world_size,
             .height = self.world_height,
         },
@@ -243,7 +250,7 @@ fn write_default(io: std.Io, data_dir: std.Io.Dir, config: *const Config) void {
     var buf: [1024]u8 = undefined;
     const contents = std.fmt.bufPrint(
         &buf,
-        "server-name:{s}\nmotd:{s}\nseed:{d}\nsave-location:{s}\nworld-size:{s}\nworld-height:{s}\nsave-format:{s}\nlogin-timeout-ms:{d}\nmax-pending-logins:{d}\nmax-connections-per-ip:{d}\nwhitelist:false\nauth:{s}\nauth-grace-period-seconds:{d}\nmax-accounts:{d}\nbackup-autosave-seconds:{d}\nheartbeat-url:\n",
+        "server-name:{s}\nmotd:{s}\nseed:{d}\nsave-location:{s}\nworld-size:{s}\nworld-height:{s}\ngame-mode:{s}\nsave-format:{s}\nlogin-timeout-ms:{d}\nmax-pending-logins:{d}\nmax-connections-per-ip:{d}\nwhitelist:false\nauth:{s}\nauth-grace-period-seconds:{d}\nmax-accounts:{d}\nbackup-autosave-seconds:{d}\nheartbeat-url:\n",
         .{
             config.server_name[0..config.server_name_len],
             config.motd[0..config.motd_len],
@@ -251,6 +258,7 @@ fn write_default(io: std.Io, data_dir: std.Io.Dir, config: *const Config) void {
             config.save_location_slice(),
             @tagName(config.world_size),
             @tagName(config.world_height),
+            @tagName(config.game_mode),
             @tagName(config.save_format),
             config.login_timeout_ms,
             config.max_pending_logins,

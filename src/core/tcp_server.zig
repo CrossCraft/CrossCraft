@@ -471,6 +471,13 @@ fn pending_login_entry(ctx: *anyopaque) void {
     assert(total_read <= slot.data.read_buffer.len);
     const request = Server.parse_login_frame(slot.data.read_buffer[0..LoginFrameLen]) catch |err| {
         log.info("Rejecting malformed login: {}", .{err});
+        switch (err) {
+            error.UnsupportedProtocolVersion => protocol.send_disconnect_to_client(
+                &slot.data.writer.interface,
+                "Unsupported protocol version!",
+            ) catch {},
+            else => {},
+        }
         return;
     };
     // Expose bytes prefetched past the login frame for Client.read_loop to salvage.
