@@ -73,7 +73,7 @@ pub fn build(b: *std.Build) void {
     const zbc = b.dependency("ZeeBuffer", .{});
 
     var zbc_compile = b.addRunArtifact(zbc.artifact("zbc"));
-    zbc_compile.addFileArg(b.path("protocol.zb"));
+    zbc_compile.addFileArg(b.path("classic.zb"));
     const protocol_path = zbc_compile.addOutputFileArg("protocol.zig");
 
     const protocol = b.addModule("protocol", .{
