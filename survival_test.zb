@@ -77,6 +77,20 @@ struct InventorySlot {
     count: u8,
 }
 
+# Full hotbar + arrow counter payload (reused on wire and in saves).
+struct Inventory {
+    slots:  [InventorySlot; 9],
+    arrows: u16,
+}
+
+# Authoritative survival vitals and score (reused on wire and in saves).
+# health: 0..20 (half-hearts), air: 0..20 (half-bubbles), score: kill score.
+struct PlayerStats {
+    health: u8,
+    air:    u8,
+    score:  u32,
+}
+
 # -- Reused Protocol 7 packets: Server-bound (Client -> Server) ------------
 
 packet PlayerIDToServer : Connected[0x00] -> Server {
@@ -234,16 +248,12 @@ packet EntityUpdate : Connected[0x14] -> Client {
 
 # Full hotbar + arrow counter snapshot for the local player.
 packet PlayerInventory : Connected[0x15] -> Client {
-    slots:  [InventorySlot; 9],
-    arrows: u16,
+    inventory: Inventory,
 }
 
 # Authoritative survival vitals and score for the local player.
-# health: 0..20 (half-hearts), air: 0..20 (half-bubbles), score: kill score.
 packet PlayerData : Connected[0x16] -> Client {
-    health: u8,
-    air:    u8,
-    score:  u32,
+    stats: PlayerStats,
 }
 
 # Separate server-sent damage event.

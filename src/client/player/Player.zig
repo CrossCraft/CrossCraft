@@ -101,6 +101,22 @@ const HotbarSlotStride: i16 = 20;
 // Keep HUD quads away from the PSP depth edge.
 const HotbarBgLayer: u8 = 250;
 const SelectorLayer: u8 = 251;
+const HeartBgLayer: u8 = 250;
+const HeartFillLayer: u8 = 251;
+const BubbleLayer: u8 = 251;
+const StatusTextLayer: u8 = 252;
+const StatusRowX: i16 = -91;
+const StatusRowY: i16 = -25;
+const AirRowY: i16 = -35;
+const StatusIconCount: i16 = 10;
+const StatusIconStride: i16 = 8;
+const StatusIconSize: i16 = 9;
+const HeartBgTexX: i16 = 16;
+const HeartFullTexX: i16 = 52;
+const HeartHalfTexX: i16 = 61;
+const BubbleFullTexX: i16 = 16;
+const BubblePoppedTexX: i16 = 25;
+const BubbleTexY: i16 = 18;
 
 const HotbarScrollDeadband: f32 = 0.5;
 
@@ -247,8 +263,28 @@ walk_swing_prev: f32,
 bob_amount: f32,
 bob_amount_prev: f32,
 
-pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void {
+survival: ?World.SurvivalState,
+air_timer: f32,
+was_underwater: bool,
+
+pub fn init(
+    self: *Player,
+    x: f32,
+    y: f32,
+    z: f32,
+    writer: *std.Io.Writer,
+    game_mode: World.GameMode,
+    survival: ?World.SurvivalState,
+) !void {
     const feet_y = y - collision.EyeHeight;
+    var state: ?World.SurvivalState = if (game_mode == .survival_test) survival orelse .{} else null;
+    var initial_hotbar = DefaultHotbar;
+    if (state) |*s| {
+        s.sanitize();
+        for (s.inventory.slots, 0..) |slot, i| {
+            initial_hotbar[i] = @fromBackingInt(slot.block);
+        }
+    }
     self.* = .{
         .camera = Camera.init(x, y, z),
         .pos_x = x,
@@ -275,7 +311,7 @@ pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void
         .mouse_captured = true,
         .stick_look_speed = 3.0,
         .selected = null,
-        .hotbar = DefaultHotbar,
+        .hotbar = initial_hotbar,
         .selected_slot = 0,
         .inventory_toggle_pending = false,
         .shoulder_l_held = false,
@@ -310,6 +346,9 @@ pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void
         .walk_swing_prev = 0,
         .bob_amount = 0,
         .bob_amount_prev = 0,
+        .survival = state,
+        .air_timer = 0,
+        .was_underwater = false,
     };
 }
 
@@ -335,6 +374,10 @@ pub fn apply_server_position(self: *Player, pose: core.Server.Client.PlayerPose)
     self.hit_horizontal = false;
     self.can_liquid_jump = false;
     self.on_ground = collision.on_ground(self.pos_x, self.pos_y, self.pos_z);
+    if (self.survival != null) {
+        self.was_underwater = collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
+        self.air_timer = 0;
+    }
 }
 
 pub fn consume_fly_tap_event(self: *Player) ?FlyTapEvent {
@@ -427,6 +470,45 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     }
 
     self.sync_camera();
+
+    if (self.survival) |*survival| {
+        const air = &survival.data.air;
+        const frame_dt = Math.min(dt, MaxFrameDt);
+        const underwater = collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
+        if (underwater != self.was_underwater) {
+            self.air_timer = 0;
+            self.was_underwater = underwater;
+        }
+        if (underwater) {
+            if (air.* == 0) {
+                self.air_timer = 0;
+            } else {
+                self.air_timer += frame_dt;
+                const drain_step: f32 = 15.0 / @as(f32, @floatFromInt(World.SurvivalState.max_air));
+                while (self.air_timer >= drain_step and air.* > 0) {
+                    self.air_timer -= drain_step;
+                    air.* -= 1;
+                }
+                if (air.* == 0) self.air_timer = 0;
+            }
+        } else {
+            if (air.* >= World.SurvivalState.max_air) {
+                self.air_timer = 0;
+            } else {
+                self.air_timer += frame_dt;
+                while (self.air_timer >= 1.0 and air.* < World.SurvivalState.max_air) {
+                    self.air_timer -= 1.0;
+                    if (air.* % 2 == 1) {
+                        air.* += 1;
+                    } else {
+                        air.* = Math.min(World.SurvivalState.max_air, air.* + 2);
+                    }
+                }
+                if (air.* >= World.SurvivalState.max_air) self.air_timer = 0;
+            }
+        }
+    }
+
     self.selected = self.raycast_block(Reach);
 }
 
@@ -1049,6 +1131,7 @@ pub fn draw_ui_into(
     self: *Player,
     list: *UiDrawList,
     gui: *const Rendering.Texture,
+    icons: ?*const Rendering.Texture,
     hide_crosshair: bool,
     hud_y_shift: i16,
 ) void {
@@ -1093,6 +1176,89 @@ pub fn draw_ui_into(
         .reference = .bottom_center,
         .origin = .bottom_center,
     });
+
+    if (self.survival) |survival| {
+        if (icons) |icon_tex| {
+            const hp = survival.data.health;
+            var i: i16 = 0;
+            while (i < StatusIconCount) : (i += 1) {
+                const slot_x: i16 = StatusRowX + i * StatusIconStride;
+                list.add_sprite(&.{
+                    .texture = icon_tex,
+                    .pos_offset = .{ .x = slot_x, .y = StatusRowY - hud_y_shift },
+                    .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                    .tex_offset = .{ .x = HeartBgTexX, .y = 0 },
+                    .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                    .color = Colors.white_fg,
+                    .layer = HeartBgLayer,
+                    .reference = .bottom_center,
+                    .origin = .bottom_left,
+                });
+                const full_at: u8 = @intCast((i + 1) * 2);
+                const half_at: u8 = @intCast(i * 2 + 1);
+                const fill_x: ?i16 = if (hp >= full_at) HeartFullTexX else if (hp == half_at) HeartHalfTexX else null;
+                if (fill_x) |tex_x| {
+                    list.add_sprite(&.{
+                        .texture = icon_tex,
+                        .pos_offset = .{ .x = slot_x, .y = StatusRowY - hud_y_shift },
+                        .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .tex_offset = .{ .x = tex_x, .y = 0 },
+                        .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .color = Colors.white_fg,
+                        .layer = HeartFillLayer,
+                        .reference = .bottom_center,
+                        .origin = .bottom_left,
+                    });
+                }
+            }
+            const air = survival.data.air;
+            if (self.was_underwater or air < World.SurvivalState.max_air) {
+                var bubble_i: i16 = 0;
+                while (bubble_i < StatusIconCount) : (bubble_i += 1) {
+                    const full_at: u8 = @intCast((bubble_i + 1) * 2);
+                    const half_at: u8 = @intCast(bubble_i * 2 + 1);
+                    const bubble_x: i16 = if (air >= full_at) BubbleFullTexX else if (air == half_at) BubblePoppedTexX else continue;
+                    list.add_sprite(&.{
+                        .texture = icon_tex,
+                        .pos_offset = .{ .x = StatusRowX + bubble_i * StatusIconStride, .y = AirRowY - hud_y_shift },
+                        .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .tex_offset = .{ .x = bubble_x, .y = BubbleTexY },
+                        .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .color = Colors.white_fg,
+                        .layer = BubbleLayer,
+                        .reference = .bottom_center,
+                        .origin = .bottom_left,
+                    });
+                }
+            }
+        }
+        var arrows_buf: [32]u8 = undefined;
+        const arrows_label = std.fmt.bufPrint(&arrows_buf, "Arrows: {d}", .{survival.inventory.arrows}) catch unreachable;
+        list.add_text(&.{
+            .str = arrows_label,
+            .pos_x = -StatusRowX,
+            .pos_y = StatusRowY - hud_y_shift,
+            .color = Colors.white_fg,
+            .shadow_color = Colors.menu_gray,
+            .spacing = 0,
+            .layer = StatusTextLayer,
+            .reference = .bottom_center,
+            .origin = .bottom_right,
+        });
+        var score_buf: [32]u8 = undefined;
+        const score_label = std.fmt.bufPrint(&score_buf, "Score: &e{d}", .{survival.data.score}) catch unreachable;
+        list.add_text(&.{
+            .str = score_label,
+            .pos_x = -2,
+            .pos_y = 2,
+            .color = Colors.white_fg,
+            .shadow_color = Colors.menu_gray,
+            .spacing = 0,
+            .layer = StatusTextLayer,
+            .reference = .top_right,
+            .origin = .top_right,
+        });
+    }
 
     self.draw_hotbar_blocks(list, hud_y_shift);
 }

@@ -2,10 +2,13 @@
 // bounded bands instead of materialising a second full-world buffer.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const st = @import("survival_protocol");
 const wd = @import("../../world_dims.zig");
 
 const WorldDims = wd.WorldDims;
 const GameMode = @import("../../game_mode.zig").GameMode;
+const SurvivalState = @import("../../game_mode.zig").SurvivalState;
 
 const fmt_mod = @import("../SaveFormat.zig");
 const SaveContext = fmt_mod.SaveContext;
@@ -102,12 +105,30 @@ fn write_classic_world_compound(ctx: SaveContext, out: *std.Io.Writer) !void {
     try out.writeInt(i32, @intCast(ctx.dims.volume()), .big);
     try ctx.world.write_blocks_yzx(ctx.io, out);
 
-    var crosscraft_children: [1]nbt.Nbt = undefined;
+    var crosscraft_children: [3]nbt.Nbt = undefined;
     var metadata_children: [1]nbt.Nbt = undefined;
+    var player_data_buf: [64]u8 = undefined;
+    var player_inv_buf: [64]u8 = undefined;
     var metadata: []const nbt.Nbt = &.{};
     if (ctx.game_mode != .classic) {
+        var cc_len: usize = 1;
         crosscraft_children[0] = named("GameMode", .{ .string = @tagName(ctx.game_mode) });
-        metadata_children[0] = named("CrossCraft", .{ .compound = &crosscraft_children });
+        if (ctx.game_mode == .survival_test) {
+            assert(ctx.survival != null);
+            var survival = ctx.survival orelse unreachable;
+            survival.sanitize();
+
+            var data_writer = std.Io.Writer.fixed(&player_data_buf);
+            survival.data.write(&data_writer) catch unreachable;
+
+            var inv_writer = std.Io.Writer.fixed(&player_inv_buf);
+            survival.inventory.write(&inv_writer) catch unreachable;
+
+            crosscraft_children[1] = named("PlayerData", .{ .byte_array = data_writer.buffered() });
+            crosscraft_children[2] = named("PlayerInventory", .{ .byte_array = inv_writer.buffered() });
+            cc_len = 3;
+        }
+        metadata_children[0] = named("CrossCraft", .{ .compound = crosscraft_children[0..cc_len] });
         metadata = &metadata_children;
     }
     try named("Metadata", .{ .compound = metadata }).write(out);
@@ -181,7 +202,9 @@ fn read_classic_world_compound(
         } else if (std.mem.eql(u8, child_name, "TimeCreated") and t == .long) {
             outcome.time_created = try reader.takeInt(i64, .big);
         } else if (std.mem.eql(u8, child_name, "Metadata") and t == .compound) {
-            if (try read_metadata_game_mode(reader)) |mode| outcome.game_mode = mode;
+            const metadata = try read_metadata(reader);
+            if (metadata.game_mode) |mode| outcome.game_mode = mode;
+            outcome.survival = if (outcome.game_mode == .survival_test) metadata.survival else null;
         } else {
             try skip_payload(reader, t);
         }
@@ -192,9 +215,14 @@ fn read_classic_world_compound(
     return outcome;
 }
 
-fn read_metadata_game_mode(reader: *std.Io.Reader) !?GameMode {
+const Metadata = struct {
+    game_mode: ?GameMode = null,
+    survival: SurvivalState = .{},
+};
+
+fn read_metadata(reader: *std.Io.Reader) !Metadata {
     var name_buf: [64]u8 = undefined;
-    var game_mode: ?GameMode = null;
+    var metadata: Metadata = .{};
     while (true) {
         const t = try nbt.read_tag(reader);
         if (t == .end) break;
@@ -221,26 +249,68 @@ fn read_metadata_game_mode(reader: *std.Io.Reader) !?GameMode {
             }
             try reader.readSliceAll(name_buf[0..clen]);
             const cc_name = name_buf[0..clen];
-            if (!(std.ascii.eqlIgnoreCase(cc_name, "GameMode") and ct == .string)) {
-                try skip_payload(reader, ct);
-                continue;
-            }
-            const slen = try reader.takeInt(u16, .big);
-            if (slen > 32) {
-                try reader.discardAll64(slen);
-                log.warn("GameMode string too long ({d} bytes); falling back to Classic", .{slen});
-                continue;
-            }
-            var mode_buf: [32]u8 = undefined;
-            try reader.readSliceAll(mode_buf[0..slen]);
-            if (GameMode.parse(mode_buf[0..slen])) |mode| {
-                game_mode = mode;
+            if (std.ascii.eqlIgnoreCase(cc_name, "GameMode") and ct == .string) {
+                const slen = try reader.takeInt(u16, .big);
+                if (slen > 32) {
+                    try reader.discardAll64(slen);
+                    log.warn("GameMode string too long ({d} bytes); falling back to Classic", .{slen});
+                    continue;
+                }
+                var mode_buf: [32]u8 = undefined;
+                try reader.readSliceAll(mode_buf[0..slen]);
+                if (GameMode.parse(mode_buf[0..slen])) |mode| {
+                    metadata.game_mode = mode;
+                } else {
+                    log.warn("invalid GameMode \"{s}\"; falling back to Classic", .{mode_buf[0..slen]});
+                }
+            } else if (std.ascii.eqlIgnoreCase(cc_name, "PlayerData") and ct == .byte_array) {
+                const raw_len = try reader.takeInt(i32, .big);
+                var buf: [64]u8 = undefined;
+                if (raw_len > 0 and raw_len <= buf.len) {
+                    const slice = buf[0..@intCast(raw_len)];
+                    try reader.readSliceAll(slice);
+                    var r = std.Io.Reader.fixed(slice);
+                    if (st.PlayerStats.read(&r)) |parsed| {
+                        if (r.bufferedLen() == 0) {
+                            metadata.survival.data = parsed;
+                            metadata.survival.sanitize();
+                        } else {
+                            log.warn("PlayerData trailing bytes ({d}); ignoring", .{r.bufferedLen()});
+                        }
+                    } else |_| {
+                        log.warn("PlayerData truncated ({d} bytes); ignoring", .{raw_len});
+                    }
+                } else {
+                    if (raw_len > 0) try reader.discardAll64(@intCast(raw_len));
+                    log.warn("PlayerData unexpected length ({d}); ignoring", .{raw_len});
+                }
+            } else if (std.ascii.eqlIgnoreCase(cc_name, "PlayerInventory") and ct == .byte_array) {
+                const raw_len = try reader.takeInt(i32, .big);
+                var buf: [64]u8 = undefined;
+                if (raw_len > 0 and raw_len <= buf.len) {
+                    const slice = buf[0..@intCast(raw_len)];
+                    try reader.readSliceAll(slice);
+                    var r = std.Io.Reader.fixed(slice);
+                    if (st.Inventory.read(&r)) |parsed| {
+                        if (r.bufferedLen() == 0) {
+                            metadata.survival.inventory = parsed;
+                            metadata.survival.sanitize();
+                        } else {
+                            log.warn("PlayerInventory trailing bytes ({d}); ignoring", .{r.bufferedLen()});
+                        }
+                    } else |_| {
+                        log.warn("PlayerInventory truncated ({d} bytes); ignoring", .{raw_len});
+                    }
+                } else {
+                    if (raw_len > 0) try reader.discardAll64(@intCast(raw_len));
+                    log.warn("PlayerInventory unexpected length ({d}); ignoring", .{raw_len});
+                }
             } else {
-                log.warn("invalid GameMode \"{s}\"; falling back to Classic", .{mode_buf[0..slen]});
+                try skip_payload(reader, ct);
             }
         }
     }
-    return game_mode;
+    return metadata;
 }
 
 fn dimension_index(name: []const u8) ?u2 {

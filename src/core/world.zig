@@ -21,6 +21,7 @@ const fmt_mod = @import("world/SaveFormat.zig");
 const Math = @import("math");
 pub const SaveFormat = fmt_mod.SaveFormat;
 pub const GameMode = @import("game_mode.zig").GameMode;
+pub const SurvivalState = @import("game_mode.zig").SurvivalState;
 const BlockChangeSink = WorldSimulation.BlockChangeSink;
 
 const Block = blocks.Block;
@@ -178,6 +179,7 @@ pub fn init(
     try init_empty(allocator, io, save_dir, save_file_name, load_geometry, seed, format, storage_mode);
     errdefer deinit_components();
     provider.meta().game_mode = initial_game_mode;
+    provider.meta().survival = if (initial_game_mode == .survival_test) .{} else null;
 
     try install_local_simulation(allocator, seed);
 

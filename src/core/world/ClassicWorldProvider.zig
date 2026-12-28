@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const wd = @import("../world_dims.zig");
 const GameMode = @import("../game_mode.zig").GameMode;
+const SurvivalState = @import("../game_mode.zig").SurvivalState;
 const b = @import("../blocks.zig");
 const ChunkPool = @import("ChunkPool.zig");
 const Math = @import("math");
@@ -49,6 +50,7 @@ pub const WorldMeta = struct {
     seed: u64,
     tick_count: u64,
     game_mode: GameMode,
+    survival: ?SurvivalState,
     /// ClassicWorld metadata; the name is zero-padded after `name_len`.
     name: [64]u8,
     name_len: u8,
@@ -126,6 +128,7 @@ fn init_metadata_in_place(
             .seed = new_seed,
             .tick_count = 0,
             .game_mode = .classic,
+            .survival = null,
             .name = @splat(0),
             .name_len = 0,
             .uuid = @splat(0),

@@ -88,6 +88,7 @@ inventory_blocks: [core.blocks.InventorySlots]core.blocks.Block,
 player_list: PlayerList,
 chat: Chat,
 game_mode: World.GameMode,
+synced_survival: ?World.SurvivalState,
 social_mode: bool,
 mp_fly_unlocked: bool,
 selection: SelectionOutline,
@@ -122,7 +123,9 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
+    const survival = World.provider.meta_const().survival;
     self.game_mode = World.game_mode();
+    self.synced_survival = survival;
     const gameplay_set = try bindings.init(&engine.input);
     try engine.input.push_context(&.{
         .name = "gameplay",
@@ -190,6 +193,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             @as(f32, @floatFromInt(pose.y)) / 32.0,
             @as(f32, @floatFromInt(pose.z)) / 32.0,
             player_writer,
+            self.game_mode,
+            survival,
         );
         self.player.apply_server_position(pose);
     } else {
@@ -202,6 +207,8 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             @as(f32, @floatFromInt(dims.height - 20)),
             @as(f32, @floatFromInt(dims.depth / 2)),
             player_writer,
+            self.game_mode,
+            survival,
         );
     }
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
@@ -209,7 +216,11 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     const render_alloc = engine.allocator(.render);
     self.render_alloc = render_alloc;
 
-    try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    if (self.game_mode == .survival_test) {
+        try ResourcePack.apply_tex_set(&.{ .font, .gui, .icons, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    } else {
+        try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    }
 
     // Allocate persistent UI and overlay resources before chunk warmup so they
     // live at the base of the render pool and cannot OOM when first opened.
@@ -234,7 +245,6 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.inventory_repeat = .{};
     if (self.game_mode == .survival_test) {
         @memset(&self.inventory_blocks, .air);
-        @memset(&self.player.hotbar, .air);
     } else {
         var inv_i: u8 = 0;
         while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
@@ -390,6 +400,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     self.pause_batcher.deinit();
     self.font_batcher.deinit();
     self.world.deinit();
+    self.sync_survival();
 
     // Keep compression alive until the final singleplayer save completes.
     switch (Session.mode) {
@@ -409,6 +420,7 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
+        self.sync_survival();
         Server.tick();
         if (comptime caps.networking.multiplayer) {
             self.lan.tick();
@@ -417,6 +429,19 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     }
     ResourcePack.tick_animations();
     send_player_position(&self.player);
+}
+
+fn sync_survival(self: *@This()) void {
+    if (self.game_mode != .survival_test or Session.mode != .singleplayer) return;
+    const next = self.player.survival orelse return;
+    if (self.synced_survival) |prev| {
+        if (std.meta.eql(prev, next)) return;
+    }
+    World.lock_world();
+    defer World.unlock_world();
+
+    World.provider.meta().survival = next;
+    self.synced_survival = next;
 }
 
 fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
@@ -488,7 +513,7 @@ fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInpu
         .back => close_pause(self, engine),
         .options => enter_pause_options(self),
         .toggle_lan => toggle_lan(self, engine),
-        .save => save_pause_world(),
+        .save => save_pause_world(self),
         .dump_world => enter_pause_dump_world(self),
         .quit => {
             self.paused = false;
@@ -627,6 +652,7 @@ fn try_dump_world(self: *@This()) bool {
         log.warn("invalid world dump name: {}", .{err});
         return false;
     };
+    self.sync_survival();
     const metadata_name = std.mem.trim(u8, self.dump_world_name_slice(), " ");
     World.dump_named(result.path, metadata_name) catch |err| {
         log.err("failed to dump world: {}", .{err});
@@ -721,7 +747,8 @@ fn toggle_lan(self: *@This(), engine: *Engine) void {
     close_pause(self, engine);
 }
 
-fn save_pause_world() void {
+fn save_pause_world(self: *@This()) void {
+    self.sync_survival();
     World.save();
     if (comptime caps.saves.download) {
         World.wait_for_save();
@@ -1050,7 +1077,8 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     const hud_y_shift: i16 = if (tooltips_on) Buttons.strip_height() else 0;
 
     if (!self.hud_hidden) {
-        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), self.inventory_open, hud_y_shift);
+        const icons: ?*const Rendering.Texture = if (self.game_mode == .survival_test) ResourcePack.get_tex(.icons) else null;
+        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), icons, self.inventory_open, hud_y_shift);
     }
     if (self.inventory_open) {
         var inv_list: UiDrawList = .{};
@@ -1080,10 +1108,18 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
                 255
             else
                 @intFromFloat(self.hotbar_tooltip_timer / 0.5 * 255.0);
+            var tooltip_y: i16 = -26 - hud_y_shift;
+            if (self.game_mode == .survival_test) {
+                const bubbles = if (self.player.survival) |s|
+                    self.player.was_underwater or s.data.air < World.SurvivalState.max_air
+                else
+                    false;
+                tooltip_y = if (bubbles) -46 - hud_y_shift else -36 - hud_y_shift;
+            }
             hud_list.add_text(&.{
                 .str = name,
                 .pos_x = 0,
-                .pos_y = -26 - hud_y_shift,
+                .pos_y = tooltip_y,
                 .color = Color.rgba(255, 255, 255, alpha),
                 .shadow_color = Color.rgba(50, 50, 50, shadow_alpha),
                 .spacing = 0,

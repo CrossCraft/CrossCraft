@@ -1,4 +1,36 @@
 const std = @import("std");
+const st = @import("survival_protocol");
+const Math = @import("math");
+
+pub const SurvivalState = struct {
+    pub const max_health: u8 = 20;
+    pub const max_air: u8 = 20;
+    pub const max_stack: u8 = 99;
+    pub const default_arrows: u16 = 20;
+    pub const default_score: u32 = 0;
+
+    data: st.PlayerStats = .{
+        .health = max_health,
+        .air = max_air,
+        .score = default_score,
+    },
+    inventory: st.Inventory = .{
+        .slots = @splat(.{ .block = 0, .count = 0 }),
+        .arrows = default_arrows,
+    },
+
+    pub fn sanitize(self: *SurvivalState) void {
+        self.data.health = Math.min(self.data.health, max_health);
+        self.data.air = Math.min(self.data.air, max_air);
+        for (&self.inventory.slots) |*slot| {
+            if (slot.block == 0 or slot.count == 0) {
+                slot.* = .{ .block = 0, .count = 0 };
+            } else {
+                slot.count = Math.min(slot.count, max_stack);
+            }
+        }
+    }
+};
 
 pub const GameMode = enum {
     classic,

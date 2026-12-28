@@ -24,6 +24,7 @@ pub const Tex = enum(u8) {
     glyphs,
     rain,
     particles,
+    icons,
 
     const count = @typeInfo(Tex).@"enum".field_names.len;
 };
@@ -42,6 +43,7 @@ fn tex_path(id: Tex) []const u8 {
         .glyphs => caps.resources.glyph_texture,
         .rain => "minecraft/textures/rain",
         .particles => "minecraft/textures/particles",
+        .icons => "minecraft/textures/gui/icons",
     };
 }
 

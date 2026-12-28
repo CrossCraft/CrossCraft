@@ -169,6 +169,7 @@ fn save_worker(self: *WorldSaver) void {
             .seed = meta.seed,
             .tick_count = meta.tick_count,
             .game_mode = meta.game_mode,
+            .survival = meta.survival,
             .world = data,
             .io = self.io,
             .name = world_name_buf[0..world_name.len],
@@ -246,6 +247,7 @@ pub fn try_load(self: *WorldSaver, data: *WorldProvider, scratch: std.mem.Alloca
     meta.seed = outcome.seed;
     meta.tick_count = outcome.tick_count;
     meta.game_mode = outcome.game_mode;
+    meta.survival = outcome.survival;
     if (outcome.name_len > 0) {
         meta.name = outcome.name;
         meta.name_len = outcome.name_len;

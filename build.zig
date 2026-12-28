@@ -81,6 +81,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    var zbc_st_compile = b.addRunArtifact(zbc.artifact("zbc"));
+    zbc_st_compile.addFileArg(b.path("survival_test.zb"));
+    const st_protocol_path = zbc_st_compile.addOutputFileArg("survival_test.zig");
+
+    const survival_protocol = b.addModule("survival_protocol", .{
+        .root_source_file = st_protocol_path,
+        .optimize = optimize,
+    });
+
     const worldgen = b.addModule("worldgen", .{
         .root_source_file = b.path("src/core/worldgen/root.zig"),
         .optimize = .fast,
@@ -95,6 +104,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "protocol", .module = protocol },
+            .{ .name = "survival_protocol", .module = survival_protocol },
             .{ .name = "worldgen", .module = worldgen },
             .{ .name = "capabilities", .module = capabilities },
             .{ .name = "math", .module = math },
@@ -342,6 +352,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             });
             root.addImport("protocol", protocol);
+            root.addImport("survival_protocol", survival_protocol);
             root.addImport("capabilities", capabilities);
             root.addImport("math", math);
             root.addImport("worldgen", worldgen);
