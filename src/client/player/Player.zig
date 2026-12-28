@@ -492,20 +492,8 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
                 if (air.* == 0) self.air_timer = 0;
             }
         } else {
-            if (air.* >= World.SurvivalState.max_air) {
-                self.air_timer = 0;
-            } else {
-                self.air_timer += frame_dt;
-                while (self.air_timer >= 1.0 and air.* < World.SurvivalState.max_air) {
-                    self.air_timer -= 1.0;
-                    if (air.* % 2 == 1) {
-                        air.* += 1;
-                    } else {
-                        air.* = Math.min(World.SurvivalState.max_air, air.* + 2);
-                    }
-                }
-                if (air.* >= World.SurvivalState.max_air) self.air_timer = 0;
-            }
+            air.* = World.SurvivalState.max_air;
+            self.air_timer = 0;
         }
     }
 
