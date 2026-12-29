@@ -116,9 +116,13 @@ const AirRowY: i16 = -35;
 const StatusIconCount: i16 = 10;
 const StatusIconStride: i16 = 8;
 const StatusIconSize: i16 = 9;
-const HeartBgTexX: i16 = 16;
+const HeartBgFrames = [_]i16{ 16, 25, 34, 43 };
+const HeartBgFrameDuration: f32 = 0.10;
 const HeartFullTexX: i16 = 52;
 const HeartHalfTexX: i16 = 61;
+const HeartFullFlashTexX: i16 = 70;
+const HeartHalfFlashTexX: i16 = 79;
+const LowHealthThreshold: u8 = 4;
 const BubbleFullTexX: i16 = 16;
 const BubblePoppedTexX: i16 = 25;
 const BubbleTexY: i16 = 18;
@@ -279,6 +283,8 @@ survival: ?World.SurvivalState,
 hurt_timer: f32,
 hurt_tilt_sign: f32,
 death_time: f32,
+hud_tick_accum: f32,
+hud_tick: u32,
 
 pub fn init(
     self: *Player,
@@ -362,6 +368,8 @@ pub fn init(
         .hurt_timer = 0,
         .hurt_tilt_sign = 1.0,
         .death_time = 0,
+        .hud_tick_accum = 0,
+        .hud_tick = 0,
     };
 }
 
@@ -488,6 +496,11 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
 
     if (self.hurt_timer > 0.0) {
         self.hurt_timer = Math.max(0.0, self.hurt_timer - dt);
+    }
+    self.hud_tick_accum += Math.min(dt, MaxFrameDt);
+    while (self.hud_tick_accum >= Tick) {
+        self.hud_tick_accum -= Tick;
+        self.hud_tick +%= 1;
     }
 
     if (self.is_dead()) {
@@ -1256,14 +1269,32 @@ pub fn draw_ui_into(
     if (self.survival) |survival| {
         if (icons) |icon_tex| {
             const hp = survival.data.health;
+            const iframes = self.hurt_timer > 0.0;
+            // Play the 4 container frames (black -> white -> red -> white) once on hit.
+            const bg_tex_x: i16 = if (iframes) blk: {
+                const elapsed = HurtDuration - self.hurt_timer;
+                const frame_idx: usize = @intFromFloat(elapsed / HeartBgFrameDuration);
+                break :blk if (frame_idx < HeartBgFrames.len) HeartBgFrames[frame_idx] else HeartBgFrames[0];
+            } else HeartBgFrames[0];
+            const full_tex_x: i16 = if (iframes) HeartFullFlashTexX else HeartFullTexX;
+            const half_tex_x: i16 = if (iframes) HeartHalfFlashTexX else HeartHalfTexX;
+            // Discrete per-heart 1px vertical jitter at 20 TPS when at or below 4 HP
+            // (minecraft.wiki/w/Health).
+            const low_hp = hp > 0 and hp <= LowHealthThreshold;
+
             var i: i16 = 0;
             while (i < StatusIconCount) : (i += 1) {
                 const slot_x: i16 = StatusRowX + i * StatusIconStride;
+                const jitter_y: i16 = if (low_hp) blk: {
+                    const hash = (self.hud_tick *% 2654435761) ^ (@as(u32, @intCast(i)) *% 2246822519);
+                    break :blk if ((hash >> 31) != 0) -1 else 0;
+                } else 0;
+                const heart_y: i16 = StatusRowY - hud_y_shift + jitter_y;
                 list.add_sprite(&.{
                     .texture = icon_tex,
-                    .pos_offset = .{ .x = slot_x, .y = StatusRowY - hud_y_shift },
+                    .pos_offset = .{ .x = slot_x, .y = heart_y },
                     .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
-                    .tex_offset = .{ .x = HeartBgTexX, .y = 0 },
+                    .tex_offset = .{ .x = bg_tex_x, .y = 0 },
                     .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
                     .color = Colors.white_fg,
                     .layer = HeartBgLayer,
@@ -1272,11 +1303,11 @@ pub fn draw_ui_into(
                 });
                 const full_at: u8 = @intCast((i + 1) * 2);
                 const half_at: u8 = @intCast(i * 2 + 1);
-                const fill_x: ?i16 = if (hp >= full_at) HeartFullTexX else if (hp == half_at) HeartHalfTexX else null;
+                const fill_x: ?i16 = if (hp >= full_at) full_tex_x else if (hp == half_at) half_tex_x else null;
                 if (fill_x) |tex_x| {
                     list.add_sprite(&.{
                         .texture = icon_tex,
-                        .pos_offset = .{ .x = slot_x, .y = StatusRowY - hud_y_shift },
+                        .pos_offset = .{ .x = slot_x, .y = heart_y },
                         .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
                         .tex_offset = .{ .x = tex_x, .y = 0 },
                         .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },

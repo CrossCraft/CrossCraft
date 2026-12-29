@@ -286,7 +286,11 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         log.warn("bundled save import failed; continuing without archival world: {}", .{err});
     };
     if (build_options.embed_pack) {
-        engine.dirs.data.access(engine.io, "pack.zip", .{}) catch {
+        const needs_extract = blk: {
+            const st = engine.dirs.data.statFile(engine.io, "pack.zip", .{}) catch break :blk true;
+            break :blk st.size != embedded_pack.len;
+        };
+        if (needs_extract) {
             const file = engine.dirs.data.createFile(engine.io, "pack.zip", .{}) catch |err|
                 return menu_init_error("extract_pack_create", err);
             defer file.close(engine.io);
@@ -295,7 +299,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                 log.err("failed to extract pack.zip to data dir: {}", .{err});
                 return menu_init_error("extract_pack_write", err);
             };
-        };
+        }
     }
 
     Options.load(engine.io, engine.dirs.data);
