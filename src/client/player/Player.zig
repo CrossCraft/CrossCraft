@@ -1448,7 +1448,7 @@ fn draw_hotbar_blocks(self: *const Player, list: *UiDrawList, hud_y_shift: i16) 
             const count_label = std.fmt.bufPrint(&count_buf, "{d}", .{slot.count}) catch unreachable;
             list.add_text(&.{
                 .str = count_label,
-                .pos_x = HotbarSlotStride * @as(i16, @intCast(i)) - 71,
+                .pos_x = HotbarSlotStride * @as(i16, @intCast(i)) - 72,
                 .pos_y = -3 - hud_y_shift,
                 .color = Colors.white_fg,
                 .shadow_color = Colors.menu_gray,
