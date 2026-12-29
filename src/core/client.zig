@@ -825,16 +825,17 @@ fn handle_set_block(ctx: *anyopaque, event: zb.SetBlockToServer) !void {
             .z = event.z,
             .mode = event.mode,
             .block = event.block,
+            .slot = self.selected_slot,
         } });
         return;
     }
-    apply_set_block(self, event);
+    apply_set_block(self, event, self.selected_slot);
 }
 
 /// Apply an authenticated block edit under the exclusive world lock. Runs on
 /// the connection thread when no host context is installed, and on the
 /// ordered gameplay context after host interception otherwise.
-pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
+pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer, slot_index: u8) void {
     world.lock_world();
     defer world.unlock_world();
 
@@ -850,11 +851,27 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
 
     const block: blocks.Block = @fromBackingInt(@intCast(event.block));
 
-    if (mode == .create and block.is_fluid()) {
+    if (mode == .create and block.is_fluid() and self.game_mode == .classic) {
         return;
     }
 
     const old_block = world.provider.get_block(event.x, event.y, event.z);
+
+    var survival_slot: ?usize = null;
+    if (mode == .create and self.game_mode == .survival_test) {
+        const survival = &(self.survival orelse return);
+        const block_id = @backingInt(block);
+        if (block.is_air() or block.is_fluid() or
+            slot_index >= survival.inventory.slots.len or
+            survival.inventory.slots[slot_index].block != block_id or
+            survival.inventory.slots[slot_index].count == 0)
+        {
+            self.send_block_change(event.x, event.y, event.z, old_block) catch {};
+            self.send_player_inventory(survival.inventory) catch {};
+            return;
+        }
+        survival_slot = slot_index;
+    }
 
     var emitted: u32 = 0;
     if (mode == .destroy) {
@@ -863,32 +880,39 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
         // Partial blocks can be targeted through their empty subvolume. Only
         // air and fluids are replaceable, except slab + slab promotes in-place.
         if (old_block == .slab and block == .slab) {
-            _ = world.set_block(Server.block_change_sink, event.x, event.y, event.z, .double_slab);
-            return;
-        }
-        if (!old_block.is_place_replaceable()) {
+            emitted = world.set_block(Server.block_change_sink, event.x, event.y, event.z, .double_slab);
+        } else if (!old_block.is_place_replaceable()) {
             Server.broadcast_block_change(event.x, event.y, event.z, old_block);
             return;
+        } else if (block == .slab and event.y > 0 and
+            world.provider.get_block(event.x, event.y - 1, event.z) == .slab)
+        {
+            // Reassert this cell to undo optimistic client placement before upgrading the slab below.
+            Server.broadcast_block_change(event.x, event.y, event.z, old_block);
+            emitted = world.set_block(Server.block_change_sink, event.x, event.y - 1, event.z, .double_slab);
+        } else {
+            emitted = world.set_block(Server.block_change_sink, event.x, event.y, event.z, block);
         }
-
-        // Reassert this cell to undo optimistic client placement before
-        // upgrading the slab below.
-        if (block == .slab and event.y > 0) {
-            const below = world.provider.get_block(event.x, event.y - 1, event.z);
-            if (below == .slab) {
-                Server.broadcast_block_change(event.x, event.y, event.z, old_block);
-                _ = world.set_block(Server.block_change_sink, event.x, event.y - 1, event.z, .double_slab);
-                return;
-            }
-        }
-        emitted = world.set_block(Server.block_change_sink, event.x, event.y, event.z, block);
     }
 
-    if (mode == .create and block == .sponge) {
+    if (mode == .create and block == .sponge and emitted > 0) {
         world.sponge_absorb(Server.block_change_sink, event.x, event.y, event.z);
     }
     if (mode == .destroy and old_block == .sponge) {
         world.sponge_release(event.x, event.y, event.z);
+    }
+
+    if (emitted > 0) {
+        if (survival_slot) |slot_idx| {
+            if (self.survival) |*s| {
+                const slot = &s.inventory.slots[slot_idx];
+                assert(slot.count > 0);
+                slot.count -= 1;
+                if (slot.count == 0) slot.block = 0;
+                if (self.local) world.provider.meta().survival = s.*;
+                self.send_player_inventory(s.inventory) catch {};
+            }
+        }
     }
 
     // A host policy guard may have denied the whole logical operation (for
@@ -897,7 +921,8 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer) void {
     // operations already corrected clients through the change sink.
     if (emitted == 0) {
         const settled = world.provider.get_block(event.x, event.y, event.z);
-        if (settled != if (mode == .destroy) blocks.Block.air else block) {
+        const promoted = mode == .create and old_block == .slab and block == .slab;
+        if (promoted or settled != if (mode == .destroy) blocks.Block.air else block) {
             Server.broadcast_block_change(event.x, event.y, event.z, settled);
         }
     }

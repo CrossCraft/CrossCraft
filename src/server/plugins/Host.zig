@@ -46,6 +46,7 @@ pub const Action = union(enum) {
         z: u16,
         mode: u8,
         block: u8,
+        slot: u8 = 0,
     },
     command: struct {
         handle: ?Server.PlayerHandle,
@@ -263,7 +264,7 @@ fn dispatch_set_block(self: *Host, b: @FieldType(Action, "set_block")) void {
                 .z = b.z,
                 .mode = b.mode,
                 .block = b.block,
-            });
+            }, b.slot);
             plugins.end_edit();
             return;
         }
@@ -274,7 +275,7 @@ fn dispatch_set_block(self: *Host, b: @FieldType(Action, "set_block")) void {
             .z = b.z,
             .mode = b.mode,
             .block = b.block,
-        });
+        }, b.slot);
         return;
     }
 

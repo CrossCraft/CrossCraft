@@ -78,16 +78,21 @@ pub const Reach: f32 = 5.0;
 
 pub const HotbarSlots: u8 = 9;
 
-const DefaultHotbar: [HotbarSlots]Block = .{
-    .stone,
-    .cobblestone,
-    .brick,
-    .dirt,
-    .planks,
-    .log,
-    .leaves,
-    .glass,
-    .slab,
+pub const HotbarSlot = struct {
+    block: Block = .air,
+    count: u8 = 0,
+};
+
+const DefaultHotbar: [HotbarSlots]HotbarSlot = .{
+    .{ .block = .stone, .count = 1 },
+    .{ .block = .cobblestone, .count = 1 },
+    .{ .block = .brick, .count = 1 },
+    .{ .block = .dirt, .count = 1 },
+    .{ .block = .planks, .count = 1 },
+    .{ .block = .log, .count = 1 },
+    .{ .block = .leaves, .count = 1 },
+    .{ .block = .glass, .count = 1 },
+    .{ .block = .slab, .count = 1 },
 };
 
 const HotbarTexX: i16 = 0;
@@ -212,8 +217,9 @@ stick_look_speed: f32,
 
 selected: ?RaycastHit,
 
-hotbar: [HotbarSlots]Block,
+hotbar: [HotbarSlots]HotbarSlot,
 selected_slot: u8,
+sent_selected_slot: u8,
 
 inventory_toggle_pending: bool,
 
@@ -275,7 +281,12 @@ pub fn init(
 ) !void {
     const feet_y = y - collision.EyeHeight;
     const state: ?World.SurvivalState = if (game_mode == .survival_test) .{} else null;
-    const initial_hotbar: [HotbarSlots]Block = if (game_mode == .survival_test) @splat(.air) else DefaultHotbar;
+    var initial_hotbar: [HotbarSlots]HotbarSlot = DefaultHotbar;
+    if (state) |s| {
+        for (s.inventory.slots, 0..) |slot, i| {
+            initial_hotbar[i] = .{ .block = @fromBackingInt(slot.block), .count = slot.count };
+        }
+    }
     self.* = .{
         .camera = Camera.init(x, y, z),
         .pos_x = x,
@@ -304,6 +315,7 @@ pub fn init(
         .selected = null,
         .hotbar = initial_hotbar,
         .selected_slot = 0,
+        .sent_selected_slot = 0,
         .inventory_toggle_pending = false,
         .shoulder_l_held = false,
         .shoulder_r_held = false,
@@ -352,7 +364,7 @@ pub fn apply_survival_inventory(self: *Player, inventory: core.zb_st.Inventory) 
     survival.inventory = inventory;
     survival.sanitize();
     for (survival.inventory.slots, 0..) |slot, i| {
-        self.hotbar[i] = @fromBackingInt(slot.block);
+        self.hotbar[i] = .{ .block = @fromBackingInt(slot.block), .count = slot.count };
     }
 }
 
@@ -422,6 +434,12 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     self.mouse_captured = sys.effective_cursor_mode() == .captured;
 
     self.poll_inputs(sys, dt);
+
+    if (self.survival != null and self.selected_slot != self.sent_selected_slot) {
+        self.sent_selected_slot = self.selected_slot;
+        proto.send_select_slot_to_server(self.writer, self.selected_slot) catch {};
+        self.writer.flush() catch {};
+    }
 
     // Delay shoulder actions one frame so an L+R chord can cancel them.
     if (self.pending_shoulder_break) {
@@ -1244,13 +1262,30 @@ fn draw_hotbar_blocks(self: *const Player, list: *UiDrawList, hud_y_shift: i16) 
 
     var i: u8 = 0;
     while (i < HotbarSlots) : (i += 1) {
+        const slot = self.hotbar[i];
+        if (slot.block.is_air() or slot.count == 0) continue;
         const slot_offset_x: f32 = @floatFromInt(@as(i32, HotbarSlotStride) * @as(i32, i) - 80);
         list.add_iso_block(&.{
-            .block = self.hotbar[i],
+            .block = slot.block,
             .cx = center_x + slot_offset_x,
             .cy = slot_cy,
             .half_extent_px = HotbarBlockHalfExtent,
         });
+        if (slot.count > 1) {
+            var count_buf: [4]u8 = undefined;
+            const count_label = std.fmt.bufPrint(&count_buf, "{d}", .{slot.count}) catch unreachable;
+            list.add_text(&.{
+                .str = count_label,
+                .pos_x = HotbarSlotStride * @as(i16, @intCast(i)) - 71,
+                .pos_y = -3 - hud_y_shift,
+                .color = Colors.white_fg,
+                .shadow_color = Colors.menu_gray,
+                .spacing = 0,
+                .layer = StatusTextLayer,
+                .reference = .bottom_center,
+                .origin = .bottom_right,
+            });
+        }
     }
 }
 
@@ -1537,17 +1572,17 @@ fn do_pick_block(self: *Player) void {
     if (!block.in_inventory()) return;
 
     assert(self.selected_slot < HotbarSlots);
-    if (self.hotbar[self.selected_slot] == block) return;
+    if (self.hotbar[self.selected_slot].block == block) return;
 
     var i: u8 = 0;
     while (i < HotbarSlots) : (i += 1) {
-        if (self.hotbar[i] == block) {
+        if (self.hotbar[i].block == block) {
             self.selected_slot = i;
             return;
         }
     }
 
-    self.hotbar[self.selected_slot] = block;
+    self.hotbar[self.selected_slot] = .{ .block = block, .count = 1 };
 }
 
 fn do_place(self: *Player) void {
@@ -1555,8 +1590,9 @@ fn do_place(self: *Player) void {
     const hit = self.selected orelse return;
     if (!hit.has_place) return;
     assert(self.selected_slot < HotbarSlots);
-    const block = self.hotbar[self.selected_slot];
-    if (block.is_air()) return;
+    const slot = &self.hotbar[self.selected_slot];
+    const block = slot.block;
+    if (block.is_air() or slot.count == 0) return;
     const target = World.provider.get_block(hit.place_x, hit.place_y, hit.place_z);
     const target_replaceable = target.is_place_replaceable();
     const promotes_to_double_slab = block == .slab and

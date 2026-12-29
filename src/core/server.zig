@@ -87,6 +87,7 @@ pub const GameplayAction = union(enum) {
         z: u16,
         mode: u8,
         block: u8,
+        slot: u8,
     },
 };
 

@@ -807,7 +807,11 @@ fn update_inventory_tree(self: *@This(), engine: *Engine, in: *const ui_input.Ui
         .none => {},
         .select => {
             assert(self.player.selected_slot < Player.HotbarSlots);
-            self.player.hotbar[self.player.selected_slot] = blocks.inventory_block(self.inventory_slot);
+            const block = blocks.inventory_block(self.inventory_slot);
+            self.player.hotbar[self.player.selected_slot] = .{
+                .block = block,
+                .count = if (block.is_air()) 0 else 1,
+            };
             close_inventory(self, engine);
         },
         .back => close_inventory(self, engine),
@@ -960,16 +964,12 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     }
 
     if (!self.paused) {
-        const slot_block = self.player.hotbar[self.player.selected_slot];
+        const slot_block = self.player.hotbar[self.player.selected_slot].block;
         self.held.update(dt, slot_block, player_in_shadow(&self.player));
 
         if (self.player.selected_slot != self.prev_selected_slot) {
             self.prev_selected_slot = self.player.selected_slot;
             self.hotbar_tooltip_timer = 2.0;
-            if (self.game_mode == .survival_test) {
-                proto.send_select_slot_to_server(self.player.writer, self.player.selected_slot) catch {};
-                self.player.writer.flush() catch {};
-            }
         } else if (self.hotbar_tooltip_timer > 0) {
             self.hotbar_tooltip_timer -= dt;
             if (self.hotbar_tooltip_timer < 0) self.hotbar_tooltip_timer = 0;
@@ -1083,7 +1083,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     self.chat.draw_into(&engine.input, &hud_list, &self.font_batcher, hud_y_shift);
 
     if (self.hotbar_tooltip_timer > 0 and !self.inventory_open and !self.hud_hidden) {
-        const block = self.player.hotbar[self.player.selected_slot];
+        const block = self.player.hotbar[self.player.selected_slot].block;
         const name = block.display_name();
         if (name.len > 0) {
             const alpha: u8 = if (self.hotbar_tooltip_timer >= 0.5)
@@ -1287,7 +1287,7 @@ fn draw_hud_prompts(self: *@This(), list: *UiDrawList) void {
         if (self.player.selected) |hit| {
             const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) {
-                if (hit.has_place and !self.player.hotbar[self.player.selected_slot].is_air()) {
+                if (hit.has_place and !self.player.hotbar[self.player.selected_slot].block.is_air()) {
                     buf[n] = Prompts.place();
                     n += 1;
                 }

@@ -278,6 +278,7 @@ fn route_gameplay(action: Server.GameplayAction) void {
             .z = b.z,
             .mode = b.mode,
             .block = b.block,
+            .slot = b.slot,
         } }),
     }
 }
