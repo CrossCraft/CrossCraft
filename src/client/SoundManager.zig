@@ -36,8 +36,7 @@ var dig_entries: [material_count][max_variants]SoundEntry = @splat(@splat(.{}));
 var dig_counts: [material_count]u8 = @splat(0);
 var step_entries: [material_count][max_variants]SoundEntry = @splat(@splat(.{}));
 var step_counts: [material_count]u8 = @splat(0);
-var hurt_entries: [max_variants]SoundEntry = @splat(.{});
-var hurt_count: u8 = 0;
+var hurt_entry: SoundEntry = .{};
 var music_entries: [music_count]SoundEntry = @splat(.{});
 
 const max_voices: u32 = caps.audio.max_voices;
@@ -86,13 +85,7 @@ const mat_names: [material_count][]const u8 = .{ "stone", "grass", "gravel", "wo
 const dig_max: [material_count]u8 = .{ 4, 4, 4, 4, 3, 4, 4 };
 const step_max: [material_count]u8 = .{ 4, 4, 4, 4, 0, 4, 4 };
 
-const hurt_paths = [_][]const u8{
-    "assets/minecraft/sounds/damage/hit1.wav",
-    "assets/minecraft/sounds/damage/hit2.wav",
-    "assets/minecraft/sounds/damage/hit3.wav",
-    "assets/minecraft/sounds/random/hurt.wav",
-    "assets/minecraft/sounds/random/classic_hurt.wav",
-};
+const classic_hurt_path = "assets/minecraft/sounds/random/classic_hurt.wav";
 
 const music_paths: [music_count][]const u8 = .{
     "assets/minecraft/music/calm1.wav",
@@ -111,13 +104,10 @@ pub fn init(pack: *Zip) void {
     active_pack = pack;
     scan_entries(pack, "dig", &dig_entries, &dig_counts, &dig_max);
     scan_entries(pack, "step", &step_entries, &step_counts, &step_max);
-    hurt_entries = @splat(.{});
-    hurt_count = 0;
-    for (hurt_paths) |path| {
-        if (hurt_count >= max_variants) break;
-        hurt_entries[hurt_count] = resolve_wav(pack, path) catch continue;
-        hurt_count += 1;
-    }
+    hurt_entry = resolve_wav(pack, classic_hurt_path) catch |err| blk: {
+        log.warn("skip {s}: {}", .{ classic_hurt_path, err });
+        break :blk .{};
+    };
     scan_music(pack);
     voices = @splat(.{});
 
@@ -148,8 +138,7 @@ pub fn deinit() void {
     dig_counts = @splat(0);
     step_entries = @splat(@splat(.{}));
     step_counts = @splat(0);
-    hurt_entries = @splat(.{});
-    hurt_count = 0;
+    hurt_entry = .{};
     music_entries = @splat(.{});
 }
 
@@ -313,11 +302,9 @@ pub fn play_step(block: Block) void {
 pub fn play_hurt() void {
     if (!initialised) return;
     if (Options.current.sound_volume == 0.0) return;
-    if (hurt_count == 0) return;
-    const entry = hurt_entries[rand_u32(hurt_count)];
-    if (!entry.valid) return;
+    if (!hurt_entry.valid) return;
     const slot = find_free_sfx() orelse return;
-    start_voice(slot, entry, null, .{
+    start_voice(slot, hurt_entry, null, .{
         .volume = Options.current.sound_volume,
         .priority = .high,
     }) catch return;

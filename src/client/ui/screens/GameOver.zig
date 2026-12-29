@@ -22,7 +22,7 @@ pub fn run(ui: *Ui, score: u32, is_singleplayer: bool) Action {
     var col = ui.stack(.{ .axis = .vertical, .anchor = .middle_center, .cross_align = .center, .gap = 6 });
     var action: Action = .none;
 
-    ui.label("Game over!");
+    ui.label_scaled("Game over!", 2);
     var score_buf: [32]u8 = undefined;
     const score_label = std.fmt.bufPrint(&score_buf, "Score: &e{d}", .{score}) catch "Score: &e0";
     ui.label(score_label);

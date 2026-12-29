@@ -190,7 +190,10 @@ const FallTiltGain: f32 = 0.05;
 const FallTiltGravityOffset: f32 = 0.08;
 const HurtDuration: f32 = 0.5;
 const HurtTiltDeg: f32 = 14.0;
-const DeathTiltDeg: f32 = 25.0;
+const DeathMaxTiltDeg: f32 = 80.0;
+const DeathEyeDrop: f32 = 1.0;
+const DeathMaxZoom: f32 = 0.20;
+const DeathEaseTau: f32 = 0.35;
 
 camera: Camera,
 pos_x: f32,
@@ -275,6 +278,7 @@ bob_amount_prev: f32,
 survival: ?World.SurvivalState,
 hurt_timer: f32,
 hurt_tilt_sign: f32,
+death_time: f32,
 
 pub fn init(
     self: *Player,
@@ -357,6 +361,7 @@ pub fn init(
         .survival = state,
         .hurt_timer = 0,
         .hurt_tilt_sign = 1.0,
+        .death_time = 0,
     };
 }
 
@@ -405,6 +410,7 @@ pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
     survival.sanitize();
     if (was_dead and survival.data.health > 0) {
         self.hurt_timer = 0;
+        self.death_time = 0;
     }
 }
 
@@ -485,13 +491,17 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     }
 
     if (self.is_dead()) {
+        self.death_time += dt;
         self.mouse_captured = false;
         self.look_delta = .{ 0, 0 };
         self.move_dir = .{ 0, 0 };
         self.jumping = false;
+        self.sneaking = false;
         self.break_held = false;
         self.place_held = false;
         self.selected = null;
+        // Let gravity and residual knockback settle instead of freezing mid-air.
+        self.run_ticks(dt);
         self.sync_camera();
         return;
     }
@@ -918,14 +928,22 @@ fn sync_camera(self: *Player) void {
     self.camera.y += bob.ver;
     self.camera.z += bob.hor * sin_yaw;
     self.camera.tilt = bob.tilt;
+    const base_fov = Options.current.fov * std.math.pi / 180.0;
     if (self.is_dead()) {
-        const death_rad = DeathTiltDeg * std.math.pi / 180.0;
+        const death_factor = self.death_time / (self.death_time + DeathEaseTau);
+        self.camera.y -= DeathEyeDrop * death_factor;
+        const death_rad = (DeathMaxTiltDeg * std.math.pi / 180.0) * death_factor;
         self.camera.tilt = Math.Mat4.rotation_z(death_rad * self.hurt_tilt_sign).mul(self.camera.tilt);
-    } else if (self.hurt_timer > 0.0) {
-        const progress = 1.0 - Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
-        const curve = Math.sin(progress * progress * std.math.pi);
-        const hurt_rad = curve * (HurtTiltDeg * std.math.pi / 180.0) * self.hurt_tilt_sign;
-        self.camera.tilt = Math.Mat4.rotation_z(hurt_rad).mul(self.camera.tilt);
+        self.camera.fov = base_fov * (1.0 - DeathMaxZoom * death_factor);
+    } else {
+        self.camera.fov = base_fov;
+        if (self.hurt_timer > 0.0) {
+            var f = Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
+            f = f * f;
+            f = f * f;
+            const hurt_rad = Math.sin(f * std.math.pi) * (HurtTiltDeg * std.math.pi / 180.0) * self.hurt_tilt_sign;
+            self.camera.tilt = Math.Mat4.rotation_z(hurt_rad).mul(self.camera.tilt);
+        }
     }
     self.camera.bob_hor = bob.hor;
     self.camera.bob_ver = bob.ver;
