@@ -30,6 +30,7 @@ const Colors = @import("../graphics/Color.zig");
 const ui_input = @import("../ui/input.zig");
 const InventoryUi = @import("../ui/screens/Inventory.zig");
 const PauseMenu = @import("../ui/screens/PauseMenu.zig");
+const GameOver = @import("../ui/screens/GameOver.zig");
 const OptionsScreen = @import("../ui/screens/Options.zig");
 const ControlsScreen = @import("../ui/screens/Controls.zig");
 const DumpWorldScreen = @import("../ui/screens/DumpWorld.zig");
@@ -80,6 +81,7 @@ iso_blocks: IsoBlockDrawer,
 hud_prepared: ?UiDrawList.Prepared = null,
 inventory_prepared: ?UiDrawList.Prepared = null,
 pause_prepared: ?UiDrawList.Prepared = null,
+game_over_prepared: ?UiDrawList.Prepared = null,
 inventory_open: bool,
 inventory_slot: u8,
 inventory_ui_state: UiState,
@@ -99,8 +101,10 @@ prev_selected_slot: u8,
 report_timer: f32,
 hud_hidden: bool,
 paused: bool,
+dead: bool,
 pause_screen: PauseScreen,
 pause_ui_state: UiState,
+game_over_ui_state: UiState,
 pause_options_ui_state: UiState,
 pause_controls_ui_state: UiState,
 pause_dump_ui_state: UiState,
@@ -110,6 +114,7 @@ pause_controls_status: ControlsScreen.Status,
 dump_world_name: [DumpWorldScreen.NameMax]u8,
 dump_world_name_len: u8,
 pause_ui_repeat: ui_input.Repeat,
+game_over_ui_repeat: ui_input.Repeat,
 pause_batcher: SpriteBatcher,
 inited: bool,
 
@@ -119,6 +124,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.game_over_prepared = null;
     self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
@@ -266,11 +272,17 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer self.pause_batcher.deinit();
 
     self.paused = false;
+    self.dead = false;
     self.pause_screen = .main;
     self.pause_ui_repeat = .{};
+    self.game_over_ui_repeat = .{};
     self.pause_ui_state = .{};
     try self.pause_ui_state.init_storage(render_alloc);
     errdefer self.pause_ui_state.deinit();
+
+    self.game_over_ui_state = .{};
+    try self.game_over_ui_state.init_storage(render_alloc);
+    errdefer self.game_over_ui_state.deinit();
 
     self.pause_options_ui_state = .{};
     try self.pause_options_ui_state.init_storage(render_alloc);
@@ -385,11 +397,14 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     if (self.hud_prepared) |*prepared| prepared.deinit();
     if (self.inventory_prepared) |*prepared| prepared.deinit();
     if (self.pause_prepared) |*prepared| prepared.deinit();
+    if (self.game_over_prepared) |*prepared| prepared.deinit();
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.game_over_prepared = null;
     self.inventory_ui_state.deinit();
     self.pause_ui_state.deinit();
+    self.game_over_ui_state.deinit();
     self.pause_options_ui_state.deinit();
     self.pause_controls_ui_state.deinit();
     self.pause_dump_ui_state.deinit();
@@ -769,6 +784,33 @@ fn close_pause(self: *@This(), engine: *Engine) void {
     ControlsScreen.cancel_capture(&engine.input, pause_controls_ctx(self));
 }
 
+fn open_game_over(self: *@This(), engine: *Engine) void {
+    if (self.dead) return;
+    if (self.paused) close_pause(self, engine);
+    if (self.inventory_open) close_inventory(self, engine);
+    if (self.chat.open) self.chat.close_overlay(&engine.input, &self.player);
+    self.social_mode = false;
+    self.dead = true;
+    self.game_over_ui_repeat = .{};
+    self.game_over_ui_state.open(ui_input.seed_focus_on_open());
+    engine.input.push_context(&.{
+        .name = "game_over",
+        .cursor_mode = .visible,
+        .actions = ui_input.menu_set(),
+        .consumes_text = true,
+    }) catch {};
+}
+
+fn close_game_over(self: *@This(), engine: *Engine) void {
+    if (!self.dead) return;
+    self.dead = false;
+    _ = engine.input.pop_context() catch {};
+    bindings.refresh_active_context(&engine.input) catch |err| log.warn("failed to refresh gameplay controls: {}", .{err});
+    self.player.look_delta = .{ 0, 0 };
+    self.player.gameplay_was_active = false;
+    self.game_over_ui_state.cancel_active_text();
+}
+
 fn open_inventory(self: *@This(), engine: *Engine) void {
     if (self.inventory_open or self.game_mode == .survival_test) return;
     self.inventory_open = true;
@@ -837,6 +879,15 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     if (self.conn.take_position()) |pose| self.player.apply_server_position(pose);
     if (self.conn.take_survival_data()) |stats| self.player.apply_survival_data(stats);
     if (self.conn.take_survival_inventory()) |inv| self.player.apply_survival_inventory(inv);
+    while (self.conn.pop_damage_event()) |ev| {
+        if (ev.pid == -1) self.player.apply_damage(ev);
+    }
+
+    if (!self.dead and self.player.is_dead()) {
+        open_game_over(self, engine);
+    } else if (self.dead and !self.player.is_dead()) {
+        close_game_over(self, engine);
+    }
 
     // Controller Select/Back toggles the social overlay (player list + chat
     // cursor). Keyboard Tab still uses the Classic hold-to-show player list.
@@ -855,13 +906,15 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         }
     }
 
-    const active_repeat = if (self.paused)
+    const active_repeat = if (self.dead)
+        &self.game_over_ui_repeat
+    else if (self.paused)
         &self.pause_ui_repeat
     else
         &self.inventory_repeat;
     const ui_in = ui_input.build_frame(&engine.input, dt, active_repeat);
 
-    const can_open_pause = !self.paused and !self.chat.open and !self.inventory_open;
+    const can_open_pause = !self.dead and !self.paused and !self.chat.open and !self.inventory_open;
     var just_opened_pause = false;
     if (focus_lost_this_frame(&engine.input) and can_open_pause) {
         open_pause(self, engine);
@@ -875,7 +928,34 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         open_pause(self, engine);
         just_opened_pause = true;
     }
-    if (self.paused) {
+    if (self.dead) {
+        var list: UiDrawList = .{};
+        var ui = begin_game_ui(self, &list, &self.game_over_ui_state, &ui_in, GameOver.LayerBase);
+        const score: u32 = if (self.player.survival) |s| s.data.score else 0;
+        const action = GameOver.run(&ui, score, Session.mode == .singleplayer);
+        ui.end();
+        switch (action) {
+            .none => {},
+            .respawn => {
+                proto.send_respawn_to_server(self.player.writer) catch {};
+                self.player.writer.flush() catch {};
+            },
+            .quit => {
+                self.dead = false;
+                self.player.look_delta = .{ 0, 0 };
+                self.game_over_ui_state.cancel_active_text();
+                MenuState.transition_here(engine);
+                return;
+            },
+        }
+        self.player.inventory_toggle_pending = false;
+        self.player.hud_toggle_pending = false;
+        self.player.rain_toggle_pending = false;
+        self.player.chat_open_pending = false;
+        self.player.chat_cmd_pending = false;
+        self.player.clear_fly_tap_state();
+        self.player.update(&engine.input, dt);
+    } else if (self.paused) {
         if (!just_opened_pause) {
             switch (self.pause_screen) {
                 .main => {
@@ -1063,8 +1143,25 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     const hud_y_shift: i16 = if (tooltips_on) Buttons.strip_height() else 0;
 
     if (!self.hud_hidden) {
+        if (!self.dead and !self.paused) {
+            const flash_alpha = self.player.hurt_flash_alpha();
+            if (flash_alpha > 0) {
+                const screen = Screen.logical_rect();
+                hud_list.add_sprite(&.{
+                    .texture = &Rendering.Texture.Default,
+                    .pos_offset = .{ .x = 0, .y = 0 },
+                    .pos_extent = .{ .x = screen.x1, .y = screen.y1 },
+                    .tex_offset = .{ .x = 0, .y = 0 },
+                    .tex_extent = .{ .x = 1, .y = 1 },
+                    .color = Color.rgba(220, 20, 20, flash_alpha),
+                    .layer = 1,
+                    .reference = .top_left,
+                    .origin = .top_left,
+                });
+            }
+        }
         const icons: ?*const Rendering.Texture = if (self.game_mode == .survival_test) ResourcePack.get_tex(.icons) else null;
-        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), icons, self.inventory_open, hud_y_shift);
+        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), icons, self.inventory_open or self.dead, hud_y_shift);
     }
     if (self.inventory_open) {
         var inv_list: UiDrawList = .{};
@@ -1125,9 +1222,21 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     try self.font_batcher.update();
 
     self.pause_batcher.clear();
+    if (self.dead) {
+        draw_overlay_dim(self, Color.rgba(120, 20, 20, 145), GameOver.DimLayer);
+        var none: ui_input.UiInput = .{};
+        var list: UiDrawList = .{};
+        var ui = begin_game_ui(self, &list, &self.game_over_ui_state, &none, GameOver.LayerBase);
+        const score: u32 = if (self.player.survival) |s| s.data.score else 0;
+        _ = GameOver.run(&ui, score, Session.mode == .singleplayer);
+        ui.end();
+        try list.prepare_into(&self.game_over_prepared, &self.font_batcher, null);
+        try self.pause_batcher.update();
+        return;
+    }
     if (!self.paused) return;
 
-    draw_pause_dim(self);
+    draw_overlay_dim(self, Color.rgba(0, 0, 0, 160), PauseMenu.DimLayer);
     var none: ui_input.UiInput = .{};
     switch (self.pause_screen) {
         .main => {
@@ -1239,13 +1348,16 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
     if (self.inventory_prepared) |*prepared| prepared.draw(&hud);
     if (self.hud_prepared) |*prepared| prepared.draw(&hud);
 
-    if (self.paused) {
+    if (self.dead) {
+        self.pause_batcher.draw(&hud);
+        if (self.game_over_prepared) |*prepared| prepared.draw(&hud);
+    } else if (self.paused) {
         self.pause_batcher.draw(&hud);
         if (self.pause_prepared) |*prepared| prepared.draw(&hud);
     }
 }
 
-fn draw_pause_dim(self: *@This()) void {
+fn draw_overlay_dim(self: *@This(), color: Color, layer: u8) void {
     const screen = Screen.logical_rect();
 
     self.pause_batcher.add_sprite(&.{
@@ -1254,8 +1366,8 @@ fn draw_pause_dim(self: *@This()) void {
         .pos_extent = .{ .x = screen.x1, .y = screen.y1 },
         .tex_offset = .{ .x = 0, .y = 0 },
         .tex_extent = .{ .x = 1, .y = 1 },
-        .color = Color.rgba(0, 0, 0, 160),
-        .layer = PauseMenu.DimLayer,
+        .color = color,
+        .layer = layer,
         .reference = .top_left,
         .origin = .top_left,
     });

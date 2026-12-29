@@ -9,9 +9,12 @@ pub const SurvivalState = struct {
     pub const max_stack: u8 = 99;
     pub const default_arrows: u16 = 20;
     pub const default_score: u32 = 0;
+    pub const default_mushroom_count: u8 = 5;
     pub const default_tnt_count: u8 = 10;
     pub const default_slots: [9]st.InventorySlot = blk: {
         var slots: [9]st.InventorySlot = @splat(.{ .block = 0, .count = 0 });
+        slots[0] = .{ .block = @backingInt(blocks.Block.mushroom_1), .count = default_mushroom_count };
+        slots[1] = .{ .block = @backingInt(blocks.Block.mushroom_2), .count = default_mushroom_count };
         slots[8] = .{ .block = @backingInt(blocks.Block.tnt), .count = default_tnt_count };
         break :blk slots;
     };

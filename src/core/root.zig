@@ -16,3 +16,4 @@ pub const CompressWorker = @import("compress_worker.zig");
 pub const Host = @import("host.zig");
 pub const OutboundQueue = @import("outbound_queue.zig");
 pub const AtomicSnapshotType = @import("atomic_snapshot.zig").AtomicSnapshotType;
+pub const EventRingType = @import("event_ring.zig").EventRingType;

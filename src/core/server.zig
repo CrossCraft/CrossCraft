@@ -89,6 +89,14 @@ pub const GameplayAction = union(enum) {
         block: u8,
         slot: u8,
     },
+    consume_item: struct {
+        client: *Client,
+        slot: u8,
+        block: u8,
+    },
+    respawn: struct {
+        client: *Client,
+    },
 };
 
 pub var on_gameplay_action: ?*const fn (GameplayAction) void = null;
@@ -776,38 +784,138 @@ pub fn tick() void {
             const client = &(players.items[i] orelse continue);
             if (!client.initialized or !client.authenticated.load(.acquire)) continue;
             const survival = &(client.survival orelse continue);
-            const pose = client.pose.load();
-            const bx: u16 = pose.x >> 5;
-            const by: u16 = pose.y >> 5;
-            const bz: u16 = pose.z >> 5;
-            const underwater = bx < dims.length and by < dims.height and bz < dims.depth and
-                world.provider.get_block(bx, by, bz).is_water();
+            if (survival.data.health == 0) continue;
 
-            var changed = false;
+            if (client.hurt_cooldown_ticks > 0) client.hurt_cooldown_ticks -= 1;
+
+            const pose = client.pose.load();
+            const tp_serial = client.teleport_serial.load(.acquire);
+            if (tp_serial != client.last_teleport_serial) {
+                client.last_teleport_serial = tp_serial;
+                client.falling = false;
+                client.fall_peak_y = pose.y;
+                client.last_pose_y = pose.y;
+            }
+
+            const bx: u16 = pose.x >> 5;
+            const eye_by: u16 = pose.y >> 5;
+            const bz: u16 = pose.z >> 5;
+            const feet_fp: u16 = pose.y -| 51;
+            const feet_by: u16 = feet_fp >> 5;
+            const body_by: u16 = (pose.y -| 25) >> 5;
+
+            const in_xz = bx < dims.length and bz < dims.depth;
+            const eye_block = if (in_xz and eye_by < dims.height) world.provider.get_block(bx, eye_by, bz) else blocks.Block.air;
+            const feet_block = if (in_xz and feet_by < dims.height) world.provider.get_block(bx, feet_by, bz) else blocks.Block.air;
+            const body_block = if (in_xz and body_by < dims.height) world.provider.get_block(bx, body_by, bz) else blocks.Block.air;
+
+            const underwater = eye_block.is_water();
+            const in_water = underwater or feet_block.is_water() or body_block.is_water();
+            const in_lava = eye_block.is_lava() or feet_block.is_lava() or body_block.is_lava();
+
+            var air_changed = false;
+            // Survival Test oxygen: 15s breath (15 ticks/step), instant refill on surface,
+            // 2 drowning dmg/sec at 0 air (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
             if (underwater) {
                 if (survival.data.air > 0) {
                     client.air_ticks += 1;
-                    // 15s total / 20 half-bubbles at 20 TPS = 15 ticks per step.
                     if (client.air_ticks >= 15) {
                         client.air_ticks = 0;
                         survival.data.air -= 1;
-                        changed = true;
+                        air_changed = true;
                     }
                 } else {
                     client.air_ticks = 0;
+                    client.drown_ticks += 1;
+                    if (client.drown_ticks >= 20) {
+                        client.drown_ticks = 0;
+                        client.apply_damage(2, .drown, 0, 0, 0);
+                    }
                 }
             } else {
                 client.air_ticks = 0;
+                client.drown_ticks = 0;
                 if (survival.data.air < world.SurvivalState.max_air) {
                     survival.data.air = world.SurvivalState.max_air;
-                    changed = true;
+                    air_changed = true;
                 }
             }
-
-            if (changed) {
+            if (air_changed) {
                 if (client.local) world.provider.meta().survival = survival.*;
                 client.send_player_data(survival.data) catch {};
             }
+
+            // Survival Test lava: 10 HP (5 hearts) every 0.75s (15 ticks)
+            // (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
+            if (in_lava and survival.data.health > 0) {
+                if (client.lava_ticks == 0) {
+                    if (client.hurt_cooldown_ticks == 0) {
+                        client.apply_damage(10, .lava, 0, 200, 0);
+                        client.lava_ticks = 15;
+                    }
+                } else {
+                    client.lava_ticks -= 1;
+                }
+            } else {
+                client.lava_ticks = 0;
+            }
+
+            // Ground check across the player's +/-0.3 block horizontal footprint.
+            const x_min: u16 = (pose.x -| 9) >> 5;
+            const x_max: u16 = (pose.x +| 9) >> 5;
+            const z_min: u16 = (pose.z -| 9) >> 5;
+            const z_max: u16 = (pose.z +| 9) >> 5;
+            const frac_y: u16 = feet_fp & 31;
+            var on_ground = false;
+            const corners = [4][2]u16{
+                .{ x_min, z_min },
+                .{ x_max, z_min },
+                .{ x_min, z_max },
+                .{ x_max, z_max },
+            };
+            for (corners) |c| {
+                if (c[0] >= dims.length or c[1] >= dims.depth) continue;
+                if (feet_by > 0 and frac_y <= 6 and feet_by - 1 < dims.height) {
+                    if (world.provider.get_block(c[0], feet_by - 1, c[1]).is_solid()) {
+                        on_ground = true;
+                        break;
+                    }
+                }
+                if (feet_by < dims.height) {
+                    const b = world.provider.get_block(c[0], feet_by, c[1]);
+                    if (b == .slab and frac_y <= 18) {
+                        on_ground = true;
+                        break;
+                    }
+                }
+            }
+
+            if (in_water or in_lava) {
+                client.falling = false;
+                client.fall_peak_y = pose.y;
+            } else if (on_ground) {
+                if (client.falling and client.fall_peak_y > pose.y) {
+                    const drop_fp = client.fall_peak_y - pose.y;
+                    // Fall damage above 3 blocks (96/32) = ceil(drop - 3) HP (minecraft.wiki/w/Damage).
+                    if (drop_fp > 96 and survival.data.health > 0) {
+                        const raw_dmg = (drop_fp - 96 + 31) >> 5;
+                        const dmg: u8 = @intCast(Math.min(raw_dmg, @as(u16, world.SurvivalState.max_health)));
+                        client.apply_damage(dmg, .fall, 0, 0, 0);
+                    }
+                }
+                client.falling = false;
+                client.fall_peak_y = pose.y;
+            } else {
+                if (!client.falling) {
+                    if (pose.y < client.last_pose_y) {
+                        client.falling = true;
+                        client.fall_peak_y = client.last_pose_y;
+                    }
+                } else if (pose.y > client.fall_peak_y) {
+                    client.fall_peak_y = pose.y;
+                }
+            }
+            client.last_pose_y = pose.y;
         }
     }
     world.unlock_world();

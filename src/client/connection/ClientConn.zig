@@ -38,6 +38,7 @@ protocol: ProtocolDispatcher,
 correction: core.AtomicSnapshotType(Pose),
 survival_data: core.AtomicSnapshotType(zb_st.PlayerStats),
 survival_inventory: core.AtomicSnapshotType(zb_st.Inventory),
+damage_events: core.EventRingType(zb_st.PlayerDamage, 16),
 quit_requested: bool,
 /// False when sharing World.provider with an embedded local server so edits already applied authoritatively are not re-applied out of order.
 apply_block_changes: bool,
@@ -55,6 +56,7 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer, g
     self.correction = .{};
     self.survival_data = .{};
     self.survival_inventory = .{};
+    self.damage_events = .{};
     self.quit_requested = false;
     self.apply_block_changes = true;
     self.world_renderer = null;
@@ -118,6 +120,7 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer, g
             if (mode == .survival_test) {
                 proto_inst.handles.onPlayerData = on_player_data;
                 proto_inst.handles.onPlayerInventory = on_player_inventory;
+                proto_inst.handles.onPlayerDamage = on_player_damage;
             }
             self.protocol = @unionInit(ProtocolDispatcher, @tagName(mode), proto_inst);
         },
@@ -199,6 +202,10 @@ pub fn take_survival_inventory(self: *ClientConn) ?zb_st.Inventory {
     return self.survival_inventory.take();
 }
 
+pub fn pop_damage_event(self: *ClientConn) ?zb_st.PlayerDamage {
+    return self.damage_events.pop();
+}
+
 fn on_player_data(ctx: *anyopaque, event: zb_st.PlayerData) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     self.survival_data.store(event.stats);
@@ -207,6 +214,11 @@ fn on_player_data(ctx: *anyopaque, event: zb_st.PlayerData) !void {
 fn on_player_inventory(ctx: *anyopaque, event: zb_st.PlayerInventory) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     self.survival_inventory.store(event.inventory);
+}
+
+fn on_player_damage(ctx: *anyopaque, event: zb_st.PlayerDamage) !void {
+    const self: *ClientConn = @ptrCast(@alignCast(ctx));
+    _ = self.damage_events.push(event);
 }
 
 fn on_message(ctx: *anyopaque, pid: i8, message: *const [64]u8) void {

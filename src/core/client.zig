@@ -126,6 +126,13 @@ game_mode: GameMode = .classic,
 survival: ?SurvivalState = null,
 selected_slot: u8 = 0,
 air_ticks: u8 = 0,
+drown_ticks: u8 = 0,
+lava_ticks: u8 = 0,
+hurt_cooldown_ticks: u8 = 0,
+falling: bool = false,
+fall_peak_y: u16 = 0,
+last_pose_y: u16 = 0,
+last_teleport_serial: u32 = 0,
 protocol: ProtocolDispatcher = undefined,
 
 buffer: [1024]u8 = undefined,
@@ -463,6 +470,51 @@ pub fn send_player_data(self: *Client, stats: st.PlayerStats) !void {
     try self.send_packet(proto.send_player_data_to_client, .{stats});
 }
 
+pub fn send_player_damage(
+    self: *Client,
+    pid: i8,
+    amount: u8,
+    health: u8,
+    cause: st.DamageCause,
+    kb_x: i16,
+    kb_y: i16,
+    kb_z: i16,
+) !void {
+    assert(self.game_mode == .survival_test);
+    try self.send_packet(proto.send_player_damage_to_client, .{ pid, amount, health, cause, kb_x, kb_y, kb_z });
+}
+
+pub fn is_dead(self: *const Client) bool {
+    if (self.survival) |s| return s.data.health == 0;
+    return false;
+}
+
+/// Caller must hold `world.lock_world()` (or exclusive local world access).
+pub fn apply_damage(
+    self: *Client,
+    amount: u8,
+    cause: st.DamageCause,
+    kb_x: i16,
+    kb_y: i16,
+    kb_z: i16,
+) void {
+    assert(self.game_mode == .survival_test);
+    assert(amount > 0);
+    const survival = &(self.survival orelse return);
+    if (survival.data.health == 0) return;
+
+    survival.data.health -|= amount;
+    // 10-tick (0.5s) hurt immunity (minecraft.wiki/w/Damage).
+    self.hurt_cooldown_ticks = 10;
+    if (self.local) world.provider.meta().survival = survival.*;
+    if (survival.data.health == 0) {
+        if (Server.on_save_survival) |save_fn| {
+            save_fn(self.name[0..self.name_len], survival.*);
+        }
+    }
+    self.send_player_damage(-1, amount, survival.data.health, cause, kb_x, kb_y, kb_z) catch {};
+}
+
 fn send_world(self: *Client) !void {
     assert(self.id >= 0);
     assert(self.local or self.out != null);
@@ -631,6 +683,13 @@ pub fn handshake(self: *Client) !void {
         self.survival = state;
         self.selected_slot = 0;
         self.air_ticks = 0;
+        self.drown_ticks = 0;
+        self.lava_ticks = 0;
+        self.hurt_cooldown_ticks = 0;
+        self.falling = false;
+        self.fall_peak_y = own_pose.y;
+        self.last_pose_y = own_pose.y;
+        self.last_teleport_serial = self.teleport_serial.load(.acquire);
         try self.send_player_inventory(state.inventory);
         try self.send_player_data(state.data);
         _ = self.drain_outbound();
@@ -728,6 +787,7 @@ fn handle_player(ctx: *anyopaque, request: LoginRequest) !void {
 fn handle_position(ctx: *anyopaque, e: zb.PositionAndOrientationToServer) !void {
     const self = ctx_to_client(ctx);
     if (!require_active(self)) return;
+    if (self.is_dead()) return;
 
     if (!self.authenticated.load(.acquire)) {
         self.apply_position_unauthenticated(e);
@@ -762,6 +822,7 @@ fn apply_position_unauthenticated(self: *Client, e: zb.PositionAndOrientationToS
 
 /// Apply an authenticated position report on the ordered gameplay context.
 pub fn apply_position(self: *Client, e: zb.PositionAndOrientationToServer) void {
+    if (self.is_dead()) return;
     if (!self.authenticated.load(.acquire)) {
         self.apply_position_unauthenticated(e);
         return;
@@ -858,6 +919,10 @@ pub fn apply_set_block(self: *Client, event: zb.SetBlockToServer, slot_index: u8
     }
 
     const old_block = world.provider.get_block(event.x, event.y, event.z);
+    if (self.is_dead()) {
+        self.send_block_change(event.x, event.y, event.z, old_block) catch {};
+        return;
+    }
 
     var survival_slot: ?usize = null;
     if (mode == .create and self.game_mode == .survival_test) {
@@ -937,6 +1002,105 @@ fn handle_select_slot(ctx: *anyopaque, event: st.SelectSlotToServer) !void {
     self.selected_slot = event.slot;
 }
 
+fn handle_consume_item(ctx: *anyopaque, event: st.ConsumeItemToServer) !void {
+    const self = ctx_to_client(ctx);
+    if (!require_active(self)) return;
+    if (!self.authenticated.load(.acquire)) return;
+
+    if (Server.on_gameplay_action) |hook| {
+        hook(.{ .consume_item = .{
+            .client = self,
+            .slot = event.slot,
+            .block = event.block,
+        } });
+        return;
+    }
+    self.apply_consume_item(event.slot, event.block);
+}
+
+pub fn apply_consume_item(self: *Client, slot_index: u8, raw_block: u8) void {
+    world.lock_world();
+    defer world.unlock_world();
+
+    if (!self.session_open() or self.game_mode != .survival_test) return;
+    const survival = &(self.survival orelse return);
+    if (survival.data.health == 0) return;
+    if (slot_index >= survival.inventory.slots.len) return;
+
+    const slot = &survival.inventory.slots[slot_index];
+    if (slot.block != raw_block or slot.count == 0) {
+        self.send_player_inventory(survival.inventory) catch {};
+        return;
+    }
+
+    const block: blocks.Block = @fromBackingInt(raw_block);
+    // Survival Test mushrooms: brown +5 HP, red -3 HP
+    // (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
+    switch (block) {
+        .mushroom_1 => {
+            if (survival.data.health >= SurvivalState.max_health) return;
+            survival.data.health = Math.min(SurvivalState.max_health, survival.data.health + 5);
+            slot.count -= 1;
+            if (slot.count == 0) slot.block = 0;
+            if (self.local) world.provider.meta().survival = survival.*;
+            self.send_player_inventory(survival.inventory) catch {};
+            self.send_player_data(survival.data) catch {};
+        },
+        .mushroom_2 => {
+            slot.count -= 1;
+            if (slot.count == 0) slot.block = 0;
+            if (self.local) world.provider.meta().survival = survival.*;
+            self.send_player_inventory(survival.inventory) catch {};
+            self.apply_damage(3, .mushroom, 0, 0, 0);
+        },
+        else => {},
+    }
+}
+
+fn handle_respawn(ctx: *anyopaque, _: st.RespawnToServer) !void {
+    const self = ctx_to_client(ctx);
+    if (!require_active(self)) return;
+    if (!self.authenticated.load(.acquire)) return;
+
+    if (Server.on_gameplay_action) |hook| {
+        hook(.{ .respawn = .{ .client = self } });
+        return;
+    }
+    self.apply_respawn();
+}
+
+pub fn apply_respawn(self: *Client) void {
+    world.lock_world();
+    defer world.unlock_world();
+
+    if (!self.session_open() or self.game_mode != .survival_test) return;
+    const survival = &(self.survival orelse return);
+    if (survival.data.health > 0) return;
+
+    survival.* = .{};
+    self.selected_slot = 0;
+    self.air_ticks = 0;
+    self.drown_ticks = 0;
+    self.lava_ticks = 0;
+    self.hurt_cooldown_ticks = 0;
+    self.falling = false;
+
+    const spawn = world.find_spawn();
+    self.pose.store(.{ .x = spawn[0], .y = spawn[1], .z = spawn[2], .yaw = 0, .pitch = 0 });
+    _ = self.teleport_serial.fetchAdd(1, .release);
+    self.last_teleport_serial = self.teleport_serial.load(.acquire);
+    self.fall_peak_y = spawn[1];
+    self.last_pose_y = spawn[1];
+
+    if (self.local) world.provider.meta().survival = survival.*;
+    if (Server.on_save_survival) |save_fn| {
+        save_fn(self.name[0..self.name_len], survival.*);
+    }
+    self.send_player_position(-1, spawn[0], spawn[1], spawn[2], 0, 0) catch {};
+    self.send_player_inventory(survival.inventory) catch {};
+    self.send_player_data(survival.data) catch {};
+}
+
 pub fn init(self: *Client) void {
     switch (self.game_mode) {
         inline else => |mode| {
@@ -985,6 +1149,8 @@ pub fn init(self: *Client) void {
             }.call;
             if (mode == .survival_test) {
                 proto_inst.handles.onSelectSlotToServer = handle_select_slot;
+                proto_inst.handles.onConsumeItemToServer = handle_consume_item;
+                proto_inst.handles.onRespawnToServer = handle_respawn;
             }
             self.protocol = @unionInit(ProtocolDispatcher, @tagName(mode), proto_inst);
         },

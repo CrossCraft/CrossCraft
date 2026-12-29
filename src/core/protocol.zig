@@ -101,6 +101,20 @@ pub fn send_select_slot_to_server(writer: *Writer, slot: u8) !void {
     try packet.write(writer);
 }
 
+pub fn send_consume_item_to_server(writer: *Writer, slot: u8, block: Block) !void {
+    assert(slot < 9);
+    var packet = st.ConsumeItemToServer{
+        .slot = slot,
+        .block = @backingInt(block),
+    };
+    try packet.write(writer);
+}
+
+pub fn send_respawn_to_server(writer: *Writer) !void {
+    var packet = st.RespawnToServer{};
+    try packet.write(writer);
+}
+
 pub fn send_player_id_to_client(writer: *Writer, mode: GameMode, server_name: *const [64]u8, server_motd: *const [64]u8, is_op: bool) !void {
     var packet = zb.PlayerIDToClient{
         .protocol_version = @backingInt(mode),
@@ -121,6 +135,28 @@ pub fn send_player_inventory_to_client(writer: *Writer, inventory: st.Inventory)
 pub fn send_player_data_to_client(writer: *Writer, stats: st.PlayerStats) !void {
     var packet = st.PlayerData{
         .stats = stats,
+    };
+    try packet.write(writer);
+}
+
+pub fn send_player_damage_to_client(
+    writer: *Writer,
+    pid: i8,
+    amount: u8,
+    health: u8,
+    cause: st.DamageCause,
+    kb_x: i16,
+    kb_y: i16,
+    kb_z: i16,
+) !void {
+    var packet = st.PlayerDamage{
+        .pid = pid,
+        .amount = amount,
+        .health = health,
+        .cause = @backingInt(cause),
+        .kb_x = kb_x,
+        .kb_y = kb_y,
+        .kb_z = kb_z,
     };
     try packet.write(writer);
 }

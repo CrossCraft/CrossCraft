@@ -291,6 +291,14 @@ fn route_gameplay(action: Server.GameplayAction) void {
             .block = b.block,
             .slot = b.slot,
         } }),
+        .consume_item => |c| host.enqueue(.{ .consume_item = .{
+            .handle = .{ .id = @intCast(c.client.id), .generation = c.client.generation },
+            .slot = c.slot,
+            .block = c.block,
+        } }),
+        .respawn => |r| host.enqueue(.{ .respawn = .{
+            .handle = .{ .id = @intCast(r.client.id), .generation = r.client.generation },
+        } }),
     }
 }
 

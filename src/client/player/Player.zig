@@ -188,6 +188,9 @@ const BobStrengthSubsteps: u32 = 3;
 
 const FallTiltGain: f32 = 0.05;
 const FallTiltGravityOffset: f32 = 0.08;
+const HurtDuration: f32 = 0.5;
+const HurtTiltDeg: f32 = 14.0;
+const DeathTiltDeg: f32 = 25.0;
 
 camera: Camera,
 pos_x: f32,
@@ -270,6 +273,8 @@ bob_amount: f32,
 bob_amount_prev: f32,
 
 survival: ?World.SurvivalState,
+hurt_timer: f32,
+hurt_tilt_sign: f32,
 
 pub fn init(
     self: *Player,
@@ -350,13 +355,57 @@ pub fn init(
         .bob_amount = 0,
         .bob_amount_prev = 0,
         .survival = state,
+        .hurt_timer = 0,
+        .hurt_tilt_sign = 1.0,
     };
+}
+
+pub fn is_dead(self: *const Player) bool {
+    if (self.survival) |s| return s.data.health == 0;
+    return false;
+}
+
+pub fn hurt_flash_alpha(self: *const Player) u8 {
+    if (self.hurt_timer <= 0.0) return 0;
+    const frac_left = Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
+    return @intFromFloat(frac_left * 96.0);
+}
+
+pub fn apply_damage(self: *Player, event: core.zb_st.PlayerDamage) void {
+    const survival = &(self.survival orelse return);
+    survival.data.health = Math.min(event.health, World.SurvivalState.max_health);
+    self.hurt_timer = HurtDuration;
+    // Directional hurt tilt along incoming knockback (minecraft.wiki/w/Damage).
+    if (event.kb_x != 0 or event.kb_z != 0) {
+        const kb_x = @as(f32, @floatFromInt(event.kb_x)) / 1024.0;
+        const kb_z = @as(f32, @floatFromInt(event.kb_z)) / 1024.0;
+        const side = kb_x * Math.cos(self.camera.yaw) - kb_z * Math.sin(self.camera.yaw);
+        self.hurt_tilt_sign = if (side >= 0.0) 1.0 else -1.0;
+    } else {
+        self.hurt_tilt_sign = -self.hurt_tilt_sign;
+    }
+    if (event.kb_x != 0 or event.kb_y != 0 or event.kb_z != 0) {
+        self.vel_x += @as(f32, @floatFromInt(event.kb_x)) / 1024.0;
+        const kb_y = @as(f32, @floatFromInt(event.kb_y)) / 1024.0;
+        if (kb_y > 0.0) {
+            self.vel_y = Math.max(self.vel_y, kb_y);
+        } else {
+            self.vel_y += kb_y;
+        }
+        self.vel_z += @as(f32, @floatFromInt(event.kb_z)) / 1024.0;
+        if (kb_y > 0.0) self.on_ground = false;
+    }
+    SoundManager.play_hurt();
 }
 
 pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
     const survival = &(self.survival orelse return);
+    const was_dead = survival.data.health == 0;
     survival.data = stats;
     survival.sanitize();
+    if (was_dead and survival.data.health > 0) {
+        self.hurt_timer = 0;
+    }
 }
 
 pub fn apply_survival_inventory(self: *Player, inventory: core.zb_st.Inventory) void {
@@ -430,6 +479,22 @@ pub fn set_fly(self: *Player, enabled: bool) void {
 
 pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     assert(dt >= 0);
+
+    if (self.hurt_timer > 0.0) {
+        self.hurt_timer = Math.max(0.0, self.hurt_timer - dt);
+    }
+
+    if (self.is_dead()) {
+        self.mouse_captured = false;
+        self.look_delta = .{ 0, 0 };
+        self.move_dir = .{ 0, 0 };
+        self.jumping = false;
+        self.break_held = false;
+        self.place_held = false;
+        self.selected = null;
+        self.sync_camera();
+        return;
+    }
 
     self.mouse_captured = sys.effective_cursor_mode() == .captured;
 
@@ -853,6 +918,15 @@ fn sync_camera(self: *Player) void {
     self.camera.y += bob.ver;
     self.camera.z += bob.hor * sin_yaw;
     self.camera.tilt = bob.tilt;
+    if (self.is_dead()) {
+        const death_rad = DeathTiltDeg * std.math.pi / 180.0;
+        self.camera.tilt = Math.Mat4.rotation_z(death_rad * self.hurt_tilt_sign).mul(self.camera.tilt);
+    } else if (self.hurt_timer > 0.0) {
+        const progress = 1.0 - Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
+        const curve = Math.sin(progress * progress * std.math.pi);
+        const hurt_rad = curve * (HurtTiltDeg * std.math.pi / 180.0) * self.hurt_tilt_sign;
+        self.camera.tilt = Math.Mat4.rotation_z(hurt_rad).mul(self.camera.tilt);
+    }
     self.camera.bob_hor = bob.hor;
     self.camera.bob_ver = bob.ver;
 }
@@ -1587,12 +1661,23 @@ fn do_pick_block(self: *Player) void {
 
 fn do_place(self: *Player) void {
     if (!self.mouse_captured) return;
-    const hit = self.selected orelse return;
-    if (!hit.has_place) return;
     assert(self.selected_slot < HotbarSlots);
     const slot = &self.hotbar[self.selected_slot];
     const block = slot.block;
     if (block.is_air() or slot.count == 0) return;
+
+    if (self.survival) |survival| {
+        if (block == .mushroom_1 or block == .mushroom_2) {
+            if (block == .mushroom_1 and survival.data.health >= World.SurvivalState.max_health) return;
+            proto.send_consume_item_to_server(self.writer, self.selected_slot, block) catch return;
+            self.writer.flush() catch {};
+            if (self.held_renderer) |hr| hr.trigger_place();
+            return;
+        }
+    }
+
+    const hit = self.selected orelse return;
+    if (!hit.has_place) return;
     const target = World.provider.get_block(hit.place_x, hit.place_y, hit.place_z);
     const target_replaceable = target.is_place_replaceable();
     const promotes_to_double_slab = block == .slab and
