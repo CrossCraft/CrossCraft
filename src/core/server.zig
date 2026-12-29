@@ -876,7 +876,7 @@ pub fn tick() void {
             };
             for (corners) |c| {
                 if (c[0] >= dims.length or c[1] >= dims.depth) continue;
-                if (feet_by > 0 and frac_y <= 6 and feet_by - 1 < dims.height) {
+                if (feet_by > 0 and frac_y <= 1 and feet_by - 1 < dims.height) {
                     if (world.provider.get_block(c[0], feet_by - 1, c[1]).is_solid()) {
                         on_ground = true;
                         break;
@@ -884,7 +884,7 @@ pub fn tick() void {
                 }
                 if (feet_by < dims.height) {
                     const b = world.provider.get_block(c[0], feet_by, c[1]);
-                    if (b == .slab and frac_y <= 18) {
+                    if (b == .slab and frac_y >= 15 and frac_y <= 17) {
                         on_ground = true;
                         break;
                     }
@@ -897,9 +897,8 @@ pub fn tick() void {
             } else if (on_ground) {
                 if (client.falling and client.fall_peak_y > pose.y) {
                     const drop_fp = client.fall_peak_y - pose.y;
-                    // Fall damage above 3 blocks (96/32) = ceil(drop - 3) HP (minecraft.wiki/w/Damage).
-                    if (drop_fp > 96 and survival.data.health > 0) {
-                        const raw_dmg = (drop_fp - 96 + 31) >> 5;
+                    if (drop_fp >= 128 and survival.data.health > 0) {
+                        const raw_dmg = (drop_fp - 96) >> 5;
                         const dmg: u8 = @intCast(Math.min(raw_dmg, @as(u16, world.SurvivalState.max_health)));
                         client.apply_damage(dmg, .fall, 0, 0, 0);
                     }
