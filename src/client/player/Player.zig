@@ -106,7 +106,8 @@ const HotbarSlotStride: i16 = 20;
 // Keep HUD quads away from the PSP depth edge.
 const HotbarBgLayer: u8 = 250;
 const SelectorLayer: u8 = 251;
-const HeartBgLayer: u8 = 250;
+const HeartBgLayer: u8 = 249;
+const HeartFlashFillLayer: u8 = 250;
 const HeartFillLayer: u8 = 251;
 const BubbleLayer: u8 = 251;
 const StatusTextLayer: u8 = 252;
@@ -116,13 +117,15 @@ const AirRowY: i16 = -35;
 const StatusIconCount: i16 = 10;
 const StatusIconStride: i16 = 8;
 const StatusIconSize: i16 = 9;
-const HeartBgFrames = [_]i16{ 16, 25, 34, 43 };
-const HeartBgFrameDuration: f32 = 0.10;
+const HeartBgTexX: i16 = 16;
+const HeartBgFlashTexX: i16 = 25;
 const HeartFullTexX: i16 = 52;
 const HeartHalfTexX: i16 = 61;
 const HeartFullFlashTexX: i16 = 70;
 const HeartHalfFlashTexX: i16 = 79;
 const LowHealthThreshold: u8 = 4;
+const InvulnDurationTicks: u8 = 20;
+const InvulnBlinkCutoffTicks: u8 = 10;
 const BubbleFullTexX: i16 = 16;
 const BubblePoppedTexX: i16 = 25;
 const BubbleTexY: i16 = 18;
@@ -285,6 +288,8 @@ hurt_tilt_sign: f32,
 death_time: f32,
 hud_tick_accum: f32,
 hud_tick: u32,
+invuln_ticks: u8,
+last_health: u8,
 
 pub fn init(
     self: *Player,
@@ -370,6 +375,8 @@ pub fn init(
         .death_time = 0,
         .hud_tick_accum = 0,
         .hud_tick = 0,
+        .invuln_ticks = 0,
+        .last_health = if (state) |s| s.data.health else 0,
     };
 }
 
@@ -386,7 +393,14 @@ pub fn hurt_flash_alpha(self: *const Player) u8 {
 
 pub fn apply_damage(self: *Player, event: core.zb_st.PlayerDamage) void {
     const survival = &(self.survival orelse return);
-    survival.data.health = Math.min(event.health, World.SurvivalState.max_health);
+    const prev_hp = survival.data.health;
+    const new_hp = Math.min(event.health, World.SurvivalState.max_health);
+    survival.data.health = new_hp;
+    self.last_health = if (prev_hp > new_hp)
+        prev_hp
+    else
+        Math.min(new_hp +| event.amount, World.SurvivalState.max_health);
+    self.invuln_ticks = InvulnDurationTicks;
     self.hurt_timer = HurtDuration;
     // Directional hurt tilt along incoming knockback (minecraft.wiki/w/Damage).
     if (event.kb_x != 0 or event.kb_z != 0) {
@@ -419,6 +433,10 @@ pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
     if (was_dead and survival.data.health > 0) {
         self.hurt_timer = 0;
         self.death_time = 0;
+        self.invuln_ticks = 0;
+        self.last_health = survival.data.health;
+    } else if (survival.data.health > self.last_health or self.invuln_ticks == 0) {
+        self.last_health = survival.data.health;
     }
 }
 
@@ -501,6 +519,7 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     while (self.hud_tick_accum >= Tick) {
         self.hud_tick_accum -= Tick;
         self.hud_tick +%= 1;
+        if (self.invuln_ticks > 0) self.invuln_ticks -= 1;
     }
 
     if (self.is_dead()) {
@@ -1269,18 +1288,12 @@ pub fn draw_ui_into(
     if (self.survival) |survival| {
         if (icons) |icon_tex| {
             const hp = survival.data.health;
-            const iframes = self.hurt_timer > 0.0;
-            // Play the 4 container frames (black -> white -> red -> white) once on hit.
-            const bg_tex_x: i16 = if (iframes) blk: {
-                const elapsed = HurtDuration - self.hurt_timer;
-                const frame_idx: usize = @intFromFloat(elapsed / HeartBgFrameDuration);
-                break :blk if (frame_idx < HeartBgFrames.len) HeartBgFrames[frame_idx] else HeartBgFrames[0];
-            } else HeartBgFrames[0];
-            const full_tex_x: i16 = if (iframes) HeartFullFlashTexX else HeartFullTexX;
-            const half_tex_x: i16 = if (iframes) HeartHalfFlashTexX else HeartHalfTexX;
-            // Discrete per-heart 1px vertical jitter at 20 TPS when at or below 4 HP
-            // (minecraft.wiki/w/Health).
-            const low_hp = hp > 0 and hp <= LowHealthThreshold;
+            // 20-tick invuln blink cadence: (invuln_ticks / 3) % 2 == 1 while >= 10
+            // (3 ticks off, 3 on, 3 off, 2 on).
+            const blink = self.invuln_ticks >= InvulnBlinkCutoffTicks and ((self.invuln_ticks / 3) & 1) == 1;
+            const bg_tex_x: i16 = if (blink) HeartBgFlashTexX else HeartBgTexX;
+            // Discrete per-heart 1px vertical jitter at 20 TPS when <= 4 HP (including 0 HP).
+            const low_hp = hp <= LowHealthThreshold;
 
             var i: i16 = 0;
             while (i < StatusIconCount) : (i += 1) {
@@ -1303,7 +1316,23 @@ pub fn draw_ui_into(
                 });
                 const full_at: u8 = @intCast((i + 1) * 2);
                 const half_at: u8 = @intCast(i * 2 + 1);
-                const fill_x: ?i16 = if (hp >= full_at) full_tex_x else if (hp == half_at) half_tex_x else null;
+                if (blink and self.last_health > hp and hp < full_at) {
+                    const flash_x: ?i16 = if (self.last_health >= full_at) HeartFullFlashTexX else if (self.last_health == half_at) HeartHalfFlashTexX else null;
+                    if (flash_x) |tex_x| {
+                        list.add_sprite(&.{
+                            .texture = icon_tex,
+                            .pos_offset = .{ .x = slot_x, .y = heart_y },
+                            .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                            .tex_offset = .{ .x = tex_x, .y = 0 },
+                            .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                            .color = Colors.white_fg,
+                            .layer = HeartFlashFillLayer,
+                            .reference = .bottom_center,
+                            .origin = .bottom_left,
+                        });
+                    }
+                }
+                const fill_x: ?i16 = if (hp >= full_at) HeartFullTexX else if (hp == half_at) HeartHalfTexX else null;
                 if (fill_x) |tex_x| {
                     list.add_sprite(&.{
                         .texture = icon_tex,
