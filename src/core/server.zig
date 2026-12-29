@@ -94,6 +94,8 @@ pub const GameplayAction = union(enum) {
 pub var on_gameplay_action: ?*const fn (GameplayAction) void = null;
 pub var on_player_join: ?*const fn (PlayerHandle, []const u8) void = null;
 pub var on_player_leave: ?*const fn (PlayerHandle, []const u8) void = null;
+pub var on_load_survival: ?*const fn ([]const u8) ?world.SurvivalState = null;
+pub var on_save_survival: ?*const fn ([]const u8, world.SurvivalState) void = null;
 
 pub const PlayerInfo = struct {
     handle: PlayerHandle,
@@ -624,6 +626,7 @@ pub fn remove_client(handle: PlayerHandle) void {
     const initialized = client.initialized and client.authenticated.load(.acquire);
     const name = client.name;
     const name_len = client.name_len;
+    const survival_to_save: ?world.SurvivalState = if (initialized) client.survival else null;
     players.items[handle.id] = null;
 
     if (initialized) {
@@ -645,8 +648,34 @@ pub fn remove_client(handle: PlayerHandle) void {
     }
     unlock_roster();
 
+    if (survival_to_save) |state| {
+        if (on_save_survival) |save_fn| save_fn(name[0..name_len], state);
+    }
     if (console_line) |*line| {
         if (on_broadcast_chat) |hook| hook(std.mem.trimEnd(u8, line, " \x00"));
+    }
+}
+
+pub fn save_connected_survival() void {
+    const save_fn = on_save_survival orelse return;
+    const Entry = struct { name: [16]u8, len: u8, state: world.SurvivalState };
+    var entries: [MaxPlayers]Entry = undefined;
+    var count: usize = 0;
+
+    lock_roster_shared();
+    for (0..MaxPlayers) |i| {
+        const client = &(players.items[i] orelse continue);
+        if (!client.initialized or !client.authenticated.load(.acquire)) continue;
+        const state = client.survival orelse continue;
+        entries[count] = .{ .name = client.name[0..16].*, .len = client.name_len, .state = state };
+        count += 1;
+    }
+    unlock_roster_shared();
+
+    assert(count <= MaxPlayers);
+    for (entries[0..count]) |*entry| {
+        assert(entry.len <= entry.name.len);
+        save_fn(entry.name[0..entry.len], entry.state);
     }
 }
 

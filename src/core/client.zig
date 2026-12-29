@@ -619,7 +619,9 @@ pub fn handshake(self: *Client) !void {
     _ = self.drain_outbound();
 
     if (self.game_mode == .survival_test) {
-        var state: SurvivalState = if (self.local) blk: {
+        var state: SurvivalState = if (Server.on_load_survival) |load_fn|
+            load_fn(self.name[0..self.name_len]) orelse .{}
+        else if (self.local) blk: {
             world.lock_world_shared();
             defer world.unlock_world_shared();
 

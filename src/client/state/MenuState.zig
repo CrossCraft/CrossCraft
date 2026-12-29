@@ -1151,7 +1151,7 @@ fn sw_select_row(self: *@This(), engine: *Engine, row: u8) void {
     }
 
     Session.mode = .singleplayer;
-    Session.set_username("Player");
+    Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
     Session.set_singleplayer_save(entry.path());
     Session.singleplayer_seed_override = null;
     Session.singleplayer_size = null;
@@ -1184,7 +1184,7 @@ fn create_world(self: *@This(), engine: *Engine) void {
     }
 
     Session.mode = .singleplayer;
-    Session.set_username("Player");
+    Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
     Session.set_singleplayer_save(result.path);
     Session.singleplayer_seed_override = Session.seed_from_text(self.cw_seed[0..self.cw_seed_len]);
     Session.singleplayer_size = self.cw_size;
