@@ -12,7 +12,7 @@ pub const SurvivalState = struct {
     pub const default_tnt_count: u8 = 10;
     pub const default_slots: [9]st.InventorySlot = blk: {
         var slots: [9]st.InventorySlot = @splat(.{ .block = 0, .count = 0 });
-        slots[0] = .{ .block = @backingInt(blocks.Block.tnt), .count = default_tnt_count };
+        slots[8] = .{ .block = @backingInt(blocks.Block.tnt), .count = default_tnt_count };
         break :blk slots;
     };
 
