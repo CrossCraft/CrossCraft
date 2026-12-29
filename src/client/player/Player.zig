@@ -199,7 +199,8 @@ const FallTiltGravityOffset: f32 = 0.08;
 const HurtDuration: f32 = 0.5;
 const HurtTiltDeg: f32 = 14.0;
 const DeathMaxTiltDeg: f32 = 80.0;
-const DeathEyeDrop: f32 = 1.0;
+const DeathEyeHeight: f32 = 0.15;
+const DeathEyeDrop: f32 = collision.EyeHeight - DeathEyeHeight;
 const DeathMaxZoom: f32 = 0.20;
 const DeathEaseTau: f32 = 0.35;
 
