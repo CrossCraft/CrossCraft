@@ -814,12 +814,13 @@ pub fn tick() void {
             const in_lava = eye_block.is_lava() or feet_block.is_lava() or body_block.is_lava();
 
             var air_changed = false;
-            // Survival Test oxygen: 15s breath (15 ticks/step), instant refill on surface,
-            // 2 drowning dmg/sec at 0 air (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
+            // Survival Test oxygen: 10 bubbles x 1.5s (30 ticks/bubble = 15s),
+            // instant refill on surface, 2 drowning dmg/sec at 0 air
+            // (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
             if (underwater) {
                 if (survival.data.air > 0) {
                     client.air_ticks += 1;
-                    if (client.air_ticks >= 15) {
+                    if (client.air_ticks >= 30) {
                         client.air_ticks = 0;
                         survival.data.air -= 1;
                         air_changed = true;

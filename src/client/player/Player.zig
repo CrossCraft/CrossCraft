@@ -129,6 +129,7 @@ const InvulnBlinkCutoffTicks: u8 = 10;
 const BubbleFullTexX: i16 = 16;
 const BubblePoppedTexX: i16 = 25;
 const BubbleTexY: i16 = 18;
+const BubblePopTicks: u8 = 2;
 
 const HotbarScrollDeadband: f32 = 0.5;
 
@@ -290,6 +291,8 @@ hud_tick_accum: f32,
 hud_tick: u32,
 invuln_ticks: u8,
 last_health: u8,
+bubble_pop_ticks: u8,
+bubble_pop_slot: u8,
 
 pub fn init(
     self: *Player,
@@ -377,6 +380,8 @@ pub fn init(
         .hud_tick = 0,
         .invuln_ticks = 0,
         .last_health = if (state) |s| s.data.health else 0,
+        .bubble_pop_ticks = 0,
+        .bubble_pop_slot = 0,
     };
 }
 
@@ -428,6 +433,7 @@ pub fn apply_damage(self: *Player, event: core.zb_st.PlayerDamage) void {
 pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
     const survival = &(self.survival orelse return);
     const was_dead = survival.data.health == 0;
+    const prev_air = survival.data.air;
     survival.data = stats;
     survival.sanitize();
     if (was_dead and survival.data.health > 0) {
@@ -435,8 +441,17 @@ pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
         self.death_time = 0;
         self.invuln_ticks = 0;
         self.last_health = survival.data.health;
-    } else if (survival.data.health > self.last_health or self.invuln_ticks == 0) {
-        self.last_health = survival.data.health;
+        self.bubble_pop_ticks = 0;
+    } else {
+        if (survival.data.health > self.last_health or self.invuln_ticks == 0) {
+            self.last_health = survival.data.health;
+        }
+        if (self.hud_tick > 0 and survival.data.air < prev_air) {
+            self.bubble_pop_slot = survival.data.air;
+            self.bubble_pop_ticks = BubblePopTicks;
+        } else if (survival.data.air > prev_air) {
+            self.bubble_pop_ticks = 0;
+        }
     }
 }
 
@@ -520,6 +535,7 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
         self.hud_tick_accum -= Tick;
         self.hud_tick +%= 1;
         if (self.invuln_ticks > 0) self.invuln_ticks -= 1;
+        if (self.bubble_pop_ticks > 0) self.bubble_pop_ticks -= 1;
     }
 
     if (self.is_dead()) {
@@ -1351,9 +1367,13 @@ pub fn draw_ui_into(
             if (self.is_underwater() or air < World.SurvivalState.max_air) {
                 var bubble_i: i16 = 0;
                 while (bubble_i < StatusIconCount) : (bubble_i += 1) {
-                    const full_at: u8 = @intCast((bubble_i + 1) * 2);
-                    const half_at: u8 = @intCast(bubble_i * 2 + 1);
-                    const bubble_x: i16 = if (air >= full_at) BubbleFullTexX else if (air == half_at) BubblePoppedTexX else continue;
+                    const idx: u8 = @intCast(bubble_i);
+                    const bubble_x: i16 = if (idx < air)
+                        BubbleFullTexX
+                    else if (self.bubble_pop_ticks > 0 and idx == self.bubble_pop_slot)
+                        BubblePoppedTexX
+                    else
+                        continue;
                     list.add_sprite(&.{
                         .texture = icon_tex,
                         .pos_offset = .{ .x = StatusRowX + bubble_i * StatusIconStride, .y = AirRowY - hud_y_shift },

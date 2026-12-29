@@ -5,7 +5,7 @@ const Math = @import("math");
 
 pub const SurvivalState = struct {
     pub const max_health: u8 = 20;
-    pub const max_air: u8 = 20;
+    pub const max_air: u8 = 10;
     pub const max_stack: u8 = 99;
     pub const default_arrows: u16 = 20;
     pub const default_score: u32 = 0;

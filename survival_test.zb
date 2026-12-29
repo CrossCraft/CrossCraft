@@ -84,7 +84,7 @@ struct Inventory {
 }
 
 # Authoritative survival vitals and score (reused on wire and in saves).
-# health: 0..20 (half-hearts), air: 0..20 (half-bubbles), score: kill score.
+# health: 0..20 (half-hearts), air: 0..10 (bubbles), score: kill score.
 struct PlayerStats {
     health: u8,
     air:    u8,
