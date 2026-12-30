@@ -14,8 +14,8 @@
             .lazy = true,
         },
         .engine = .{
-            .url = "git+https://github.com/AetherEngine/Aether#0aa461bbda4d5a5db0748dfee6b442cea39fe87b",
-            .hash = "Aether-0.1.0-cjG28u2OHACqBmOU_5LyNghbvvnVosLblspFYK_35YIB",
+            .url = "git+https://github.com/AetherEngine/Aether#076b89d0c7461c4556d4c457eb2da916d9cd373b",
+            .hash = "Aether-0.1.0-cjG28k_WHABxB29Ae4fQ8OzGzQgsy-U6F7YJ1kZEbrEf",
         },
         .zitrus = .{
             .url = "git+https://codeberg.org/GasInfinity/zitrus#35cb3ecddb5a7abf4051d731757e73a16da3e64c",
