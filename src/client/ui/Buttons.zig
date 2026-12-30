@@ -66,13 +66,17 @@ pub fn note_input_mode(mode: input.InputMode) void {
     last_mode = mode;
 }
 
+pub fn is_touch_mode() bool {
+    return last_mode == .touch;
+}
+
 pub fn resolve_style() Style {
     if (caps.ui.compact_controller_glyphs) return .psp;
     if (caps.ui.nintendo_controller_glyphs and Options.current.controller_tooltips != .off) return .nintendo;
     return switch (Options.current.controller_tooltips) {
         // Xbox stands in for gamepads whose vendor is unknown.
         .auto => switch (last_mode) {
-            .keyboard_mouse => .kbm,
+            .keyboard_mouse, .touch => .kbm,
             .gamepad => .xbox,
         },
         .nintendo => .nintendo,

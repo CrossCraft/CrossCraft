@@ -48,3 +48,7 @@ The original ClassiCube work is licensed under the **BSD 3-Clause License**:
 
 **Modifications:**
 The code was ported to Zig and adapted/integrated for use in CrossCraft (which uses the separate Aether-Engine). All changes, the Zig implementations, and any new code written for these features are licensed under the GNU General Public License version 2 (GPLv2), the same license as the rest of CrossCraft.
+
+## Kenney (Web Touch Control Icons)
+
+The web touch control icons (`ring.svg`, `knob.svg`, `pause.png`, `inventory.png`, `break.png`, `place.png`, `jump.png`, `descend.png`, distributed via `CrossCraft-Resources`) are from Kenney's Input Prompts and Game Icons (<https://www.kenney.nl>) and are licensed under **CC0 1.0 Universal (Public Domain Dedication)**.

@@ -9,8 +9,8 @@
             .hash = "ZeeBuffer-0.2.0-RVIQu7v-AQACD5HRRz3Y9hfeI1FkL7VwGDN_DJfxVp_O",
         },
         .resources = .{
-            .url = "git+https://github.com/CrossCraft/CrossCraft-Resources#a7516d04add7961b13277d607797f06755139dba",
-            .hash = "N-V-__8AAKZcDQW-8RbORs76h_LFSYUyeLhn6m-0Hcxn9rjD",
+            .url = "git+https://github.com/CrossCraft/CrossCraft-Resources#8ccfb36e30d2526c7b1e2d93a43e5fec9bd523c1",
+            .hash = "N-V-__8AAE_GDgXfJ0WDRScIHfs9jNQKEj4Bw_XEGfhn0Ile",
             .lazy = true,
         },
         .engine = .{

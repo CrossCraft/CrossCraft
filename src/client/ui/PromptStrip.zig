@@ -14,7 +14,7 @@ pub const Prompt = struct { chord: [2]?Buttons.Button, label: []const u8, letter
 pub const DefaultPosX: i16 = 20;
 pub const DefaultPosY: i16 = caps.ui.prompt_y;
 pub fn enabled() bool {
-    return Options.current.controller_tooltips != .off;
+    return Options.current.controller_tooltips != .off and !Buttons.is_touch_mode();
 }
 const Provider = struct {
     texture: *const ae.Rendering.Texture,

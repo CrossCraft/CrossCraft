@@ -3,6 +3,7 @@ const ae = @import("aether");
 const core = @import("core");
 const capabilities = @import("capabilities");
 const widget_style = @import("WidgetStyle.zig");
+const Buttons = @import("Buttons.zig");
 const prompt_strip = @import("PromptStrip.zig");
 const prompts_mod = @import("Prompts.zig");
 const ui_input = @import("input.zig");
@@ -173,7 +174,8 @@ pub fn text_field(self: *Ui, id: WidgetId, buffer: *TextBuf, opts: TextOpts) Tex
     self.sync();
     draw_textfield(self, rect, id, buffer, opts);
     self.record(first, rect);
-    return if (result.submitted) (if (caps.ui.system_text_entry) .changed else .submit) else if (result.changed) .changed else .none;
+    const modal_text = caps.ui.system_text_entry or Buttons.is_touch_mode();
+    return if (result.submitted) (if (modal_text) .changed else .submit) else if (result.changed) .changed else .none;
 }
 pub const SlotGridStyle = enum { pause, hotbar };
 pub const SlotGridOpts = struct {

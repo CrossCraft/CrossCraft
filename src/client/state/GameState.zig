@@ -1138,6 +1138,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         });
     }
 
+    Buttons.note_input_mode(engine.input.last_input_mode());
     const tooltips_on = PromptStrip.enabled() and !self.hud_hidden;
     const show_glyphs = tooltips_on and !self.paused and !self.inventory_open;
     const hud_y_shift: i16 = if (tooltips_on) Buttons.strip_height() else 0;

@@ -132,6 +132,43 @@ const BubbleTexY: i16 = 18;
 const BubblePopTicks: u8 = 2;
 
 const HotbarScrollDeadband: f32 = 0.5;
+const HotbarTouchPadY: f32 = 4.0;
+
+pub fn hotbar_slot_at_canvas_point(
+    canvas_x: f32,
+    canvas_y: f32,
+    surface_w: u32,
+    surface_h: u32,
+    hud_y_shift: i16,
+) ?u8 {
+    if (surface_w == 0 or surface_h == 0) return null;
+    if (!std.math.isFinite(canvas_x) or !std.math.isFinite(canvas_y)) return null;
+
+    const scale = Scaling.compute(surface_w, surface_h);
+    assert(scale >= 1);
+    const scale_f: f32 = @floatFromInt(scale);
+    const lx = canvas_x / scale_f;
+    const ly = canvas_y / scale_f;
+
+    const log_w: i32 = @intCast(layout.logical_width(surface_w, scale));
+    const log_h: i32 = @intCast(layout.logical_height(surface_h, scale));
+    const ref_x: f32 = @floatFromInt(@divTrunc(log_w, 2));
+    const ref_y: f32 = @floatFromInt(log_h);
+
+    const x0 = ref_x - @as(f32, @floatFromInt(@divTrunc(HotbarW, 2)));
+    const x1 = x0 + @as(f32, @floatFromInt(HotbarW));
+    const y1 = ref_y - 1.0 - @as(f32, @floatFromInt(hud_y_shift));
+    const y0 = y1 - @as(f32, @floatFromInt(HotbarH));
+    if (lx < x0 or lx >= x1 or ly < y0 - HotbarTouchPadY or ly > Math.min(ref_y, y1 + HotbarTouchPadY)) {
+        return null;
+    }
+
+    const rel = lx - (x0 + 1.0);
+    const slot_f = Math.floor(rel / @as(f32, @floatFromInt(HotbarSlotStride)));
+    const slot_i: i32 = @intFromFloat(Math.clamp(slot_f, 0.0, @as(f32, @floatFromInt(HotbarSlots - 1))));
+    assert(slot_i >= 0 and slot_i < HotbarSlots);
+    return @intCast(slot_i);
+}
 
 const LookPixelToRad: f32 = 0.002;
 
