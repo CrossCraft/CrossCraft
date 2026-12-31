@@ -20,6 +20,7 @@ pub const WorldConfig = struct {
     seed: u64,
     save_location: []const u8,
     save_format: world.SaveFormat = world.default_format,
+    game_mode: world.GameMode = .classic,
     size: world_dims.WorldSize = .normal,
     height: world_dims.WorldHeight = .normal,
     max_load_volume: usize = world_dims.max_volume,
@@ -86,12 +87,23 @@ pub const GameplayAction = union(enum) {
         z: u16,
         mode: u8,
         block: u8,
+        slot: u8,
+    },
+    consume_item: struct {
+        client: *Client,
+        slot: u8,
+        block: u8,
+    },
+    respawn: struct {
+        client: *Client,
     },
 };
 
 pub var on_gameplay_action: ?*const fn (GameplayAction) void = null;
 pub var on_player_join: ?*const fn (PlayerHandle, []const u8) void = null;
 pub var on_player_leave: ?*const fn (PlayerHandle, []const u8) void = null;
+pub var on_load_survival: ?*const fn ([]const u8) ?world.SurvivalState = null;
+pub var on_save_survival: ?*const fn ([]const u8, world.SurvivalState) void = null;
 
 pub const PlayerInfo = struct {
     handle: PlayerHandle,
@@ -325,6 +337,7 @@ pub fn init(
         wcfg.max_gen_volume,
         wcfg.seed,
         wcfg.save_format,
+        wcfg.game_mode,
         storage_mode,
     );
     log.info("World geometry: {}x{}x{}", .{ wcfg.dims().length, wcfg.dims().height, wcfg.dims().depth });
@@ -470,15 +483,21 @@ pub const LoginAdmission = union(enum) {
 /// Parse and validate the one fixed-size frame that must arrive before a
 /// remote peer is allowed to consume a game-player slot.
 pub fn parse_login_frame(frame: []const u8) !LoginRequest {
+    const mode = world.game_mode();
     if (frame.len == 0 or frame[0] != 0x00) return error.InvalidLoginPacket;
-    const expected = protocol.packet_length_to_server(frame[0]) catch return error.InvalidLoginPacket;
+    const expected = protocol.packet_length_to_server(mode, frame[0]) catch return error.InvalidLoginPacket;
     if (frame.len != expected) return error.InvalidLoginPacket;
 
     var reader = std.Io.Reader.fixed(frame[1..]);
     const packet = try zb.PlayerIDToServer.read(&reader);
-    if (packet.protocol_version != 0x07) return error.UnsupportedProtocolVersion;
+    if (!mode.accepts_login(packet.protocol_version, packet.extension)) return error.UnsupportedProtocolVersion;
 
-    const request: LoginRequest = .{ .protocol_version = packet.protocol_version, .username = packet.username, .key = packet.key };
+    const request: LoginRequest = .{
+        .protocol_version = packet.protocol_version,
+        .username = packet.username,
+        .key = packet.key,
+        .extension = packet.extension,
+    };
     _ = try Client.login_name(request);
     return request;
 }
@@ -497,7 +516,8 @@ pub fn admit_login(
     requires_auth: bool,
     request: LoginRequest,
 ) LoginAdmission {
-    if (request.protocol_version != 0x07) return .{ .rejected = "Unsupported protocol version!" };
+    const mode = world.game_mode();
+    if (!mode.accepts_login(request.protocol_version, request.extension)) return .{ .rejected = "Unsupported protocol version!" };
 
     lock_roster();
     defer unlock_roster();
@@ -523,6 +543,7 @@ pub fn admit_login(
         .authenticated = .init(!requires_auth),
         .name = name.value,
         .name_len = name.len,
+        .game_mode = mode,
     };
     const ip_n = Math.min(ip.len, client.ip.len);
     @memcpy(client.ip[0..ip_n], ip[0..ip_n]);
@@ -537,6 +558,7 @@ pub fn local_join(reader: *std.Io.Reader, writer: *std.Io.Writer, connected: *bo
         .connected = connected,
         .local = true,
         .is_op = .init(true),
+        .game_mode = world.game_mode(),
     };
 
     lock_roster();
@@ -612,6 +634,7 @@ pub fn remove_client(handle: PlayerHandle) void {
     const initialized = client.initialized and client.authenticated.load(.acquire);
     const name = client.name;
     const name_len = client.name_len;
+    const survival_to_save: ?world.SurvivalState = if (initialized) client.survival else null;
     players.items[handle.id] = null;
 
     if (initialized) {
@@ -633,8 +656,34 @@ pub fn remove_client(handle: PlayerHandle) void {
     }
     unlock_roster();
 
+    if (survival_to_save) |state| {
+        if (on_save_survival) |save_fn| save_fn(name[0..name_len], state);
+    }
     if (console_line) |*line| {
         if (on_broadcast_chat) |hook| hook(std.mem.trimEnd(u8, line, " \x00"));
+    }
+}
+
+pub fn save_connected_survival() void {
+    const save_fn = on_save_survival orelse return;
+    const Entry = struct { name: [16]u8, len: u8, state: world.SurvivalState };
+    var entries: [MaxPlayers]Entry = undefined;
+    var count: usize = 0;
+
+    lock_roster_shared();
+    for (0..MaxPlayers) |i| {
+        const client = &(players.items[i] orelse continue);
+        if (!client.initialized or !client.authenticated.load(.acquire)) continue;
+        const state = client.survival orelse continue;
+        entries[count] = .{ .name = client.name[0..16].*, .len = client.name_len, .state = state };
+        count += 1;
+    }
+    unlock_roster_shared();
+
+    assert(count <= MaxPlayers);
+    for (entries[0..count]) |*entry| {
+        assert(entry.len <= entry.name.len);
+        save_fn(entry.name[0..entry.len], entry.state);
     }
 }
 
@@ -726,6 +775,86 @@ var tick_counter: u32 = 0;
 pub fn tick() void {
     world.lock_world();
     _ = world.tick(block_change_sink);
+    if (world.game_mode() == .survival_test) {
+        const dims = world.provider.dims();
+        lock_roster_shared();
+        defer unlock_roster_shared();
+
+        for (0..MaxPlayers) |i| {
+            const client = &(players.items[i] orelse continue);
+            if (!client.initialized or !client.authenticated.load(.acquire)) continue;
+            const survival = &(client.survival orelse continue);
+            if (survival.data.health == 0) continue;
+
+            if (client.hurt_cooldown_ticks > 0) client.hurt_cooldown_ticks -= 1;
+
+            const pose = client.pose.load();
+            const bx: u16 = pose.x >> 5;
+            const eye_by: u16 = pose.y >> 5;
+            const bz: u16 = pose.z >> 5;
+            const feet_fp: u16 = pose.y -| 51;
+            const feet_by: u16 = feet_fp >> 5;
+            const body_by: u16 = (pose.y -| 25) >> 5;
+
+            const in_xz = bx < dims.length and bz < dims.depth;
+            const eye_block = if (in_xz and eye_by < dims.height) world.provider.get_block(bx, eye_by, bz) else blocks.Block.air;
+            const feet_block = if (in_xz and feet_by < dims.height) world.provider.get_block(bx, feet_by, bz) else blocks.Block.air;
+            const body_block = if (in_xz and body_by < dims.height) world.provider.get_block(bx, body_by, bz) else blocks.Block.air;
+
+            const underwater = eye_block.is_water();
+            const in_lava = eye_block.is_lava() or feet_block.is_lava() or body_block.is_lava();
+
+            var air_changed = false;
+            // Survival Test oxygen: 10 bubbles x 1.5s (30 ticks/bubble = 15s),
+            // instant refill on surface, 2 drowning dmg/sec at 0 air
+            // (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
+            if (underwater) {
+                if (survival.data.air > 0) {
+                    client.air_ticks += 1;
+                    if (client.air_ticks >= 30) {
+                        client.air_ticks = 0;
+                        survival.data.air -= 1;
+                        air_changed = true;
+                    }
+                } else {
+                    client.air_ticks = 0;
+                    client.drown_ticks += 1;
+                    if (client.drown_ticks >= 20) {
+                        client.drown_ticks = 0;
+                        client.apply_damage(2, .drown, 0, 0, 0);
+                    }
+                }
+            } else {
+                client.air_ticks = 0;
+                client.drown_ticks = 0;
+                if (survival.data.air < world.SurvivalState.max_air) {
+                    survival.data.air = world.SurvivalState.max_air;
+                    air_changed = true;
+                }
+            }
+            if (air_changed) {
+                if (client.local) world.provider.meta().survival = survival.*;
+                client.send_player_data(survival.data) catch {};
+            }
+
+            // Survival Test lava: 10 HP (5 hearts) every 0.75s (15 ticks)
+            // (minecraft.wiki/w/Java_Edition_Classic_0.24_SURVIVAL_TEST).
+            if (in_lava and survival.data.health > 0) {
+                if (client.lava_ticks == 0) {
+                    if (client.hurt_cooldown_ticks == 0) {
+                        client.apply_damage(10, .lava, 0, 200, 0);
+                        client.lava_ticks = 15;
+                    }
+                } else {
+                    client.lava_ticks -= 1;
+                }
+            } else {
+                client.lava_ticks = 0;
+            }
+
+            client.update_fall_state(pose);
+        }
+    }
     world.unlock_world();
 
     broadcast_player_positions();

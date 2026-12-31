@@ -7,7 +7,7 @@ This file contains licensing information for third-party code, algorithms, and d
 
 Aether-Engine is not covered by these notices.
 
-## ClassiCube (Dig Animation, Physics, View Bob, and Isometric Block Drawer)
+## ClassiCube (Dig Animation, First-Person Hand, Physics, View Bob, and Isometric Block Drawer)
 
 Certain portions of this software were adapted from ClassiCube by UnknownShadow200.
 
@@ -15,6 +15,9 @@ Certain portions of this software were adapted from ClassiCube by UnknownShadow2
 
 - Dig animation: primarily from the official ClassiCube wiki descriptions
   - <https://github.com/ClassiCube/ClassiCube/wiki/Dig-animation-details>
+- First-person hand pose, arm box UV mapping, and empty-hand swing: adapted from ClassiCube's HeldBlockRenderer and Model arm rendering
+  - <https://github.com/ClassiCube/ClassiCube/blob/master/src/HeldBlockRenderer.c>
+  - <https://github.com/ClassiCube/ClassiCube/blob/master/src/Model.c>
 - Physics and view-bob code: cross-referenced in part from the ClassiCube source code.
 - Isometric block drawer (hotbar): adapted from ClassiCube's IsometricDrawer
   - <https://github.com/ClassiCube/ClassiCube/blob/master/src/IsometricDrawer.c>
@@ -48,3 +51,7 @@ The original ClassiCube work is licensed under the **BSD 3-Clause License**:
 
 **Modifications:**
 The code was ported to Zig and adapted/integrated for use in CrossCraft (which uses the separate Aether-Engine). All changes, the Zig implementations, and any new code written for these features are licensed under the GNU General Public License version 2 (GPLv2), the same license as the rest of CrossCraft.
+
+## Kenney (Web Touch Control Icons)
+
+The web touch control icons (`ring.svg`, `knob.svg`, `pause.png`, `inventory.png`, `break.png`, `place.png`, `jump.png`, `descend.png`, distributed via `CrossCraft-Resources`) are from Kenney's Input Prompts and Game Icons (<https://www.kenney.nl>) and are licensed under **CC0 1.0 Universal (Public Domain Dedication)**.

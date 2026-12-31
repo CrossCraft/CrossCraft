@@ -3,6 +3,7 @@ const ae = @import("aether");
 const core = @import("core");
 const capabilities = @import("capabilities");
 const widget_style = @import("WidgetStyle.zig");
+const Buttons = @import("Buttons.zig");
 const prompt_strip = @import("PromptStrip.zig");
 const prompts_mod = @import("Prompts.zig");
 const ui_input = @import("input.zig");
@@ -102,9 +103,13 @@ fn record(self: *Ui, first: ae.Ui.Context.Mark, rect: LogicalRect) void {
     self.sync();
 }
 pub fn label(self: *Ui, text: []const u8) void {
+    self.label_scaled(text, 1);
+}
+pub fn label_scaled(self: *Ui, text: []const u8, scale: u8) void {
+    assert(scale > 0);
     const first = self.context.mark();
-    const rect = self.flow_ptr().reserve(.{ .x = self.fonts.string_width(text, 0, 1), .y = if (text.len > 0) 8 else 0 });
-    if (text.len > 0) self.draw.add_text(&.{ .str = text, .pos_x = rect.x0, .pos_y = rect.y0, .color = Colors.white_fg, .shadow_color = Colors.menu_gray, .spacing = 0, .layer = self.layer_base + 3, .reference = .top_left, .origin = .top_left });
+    const rect = self.flow_ptr().reserve(.{ .x = self.fonts.string_width(text, 0, scale), .y = if (text.len > 0) @as(i16, scale) * 8 else 0 });
+    if (text.len > 0) self.draw.add_text(&.{ .str = text, .pos_x = rect.x0, .pos_y = rect.y0, .color = Colors.white_fg, .shadow_color = Colors.menu_gray, .spacing = 0, .scale = scale, .layer = self.layer_base + 3, .reference = .top_left, .origin = .top_left });
     self.record(first, rect);
 }
 pub fn spacer(self: *Ui, width: i16, height: i16) void {
@@ -169,7 +174,8 @@ pub fn text_field(self: *Ui, id: WidgetId, buffer: *TextBuf, opts: TextOpts) Tex
     self.sync();
     draw_textfield(self, rect, id, buffer, opts);
     self.record(first, rect);
-    return if (result.submitted) (if (caps.ui.system_text_entry) .changed else .submit) else if (result.changed) .changed else .none;
+    const modal_text = caps.ui.system_text_entry or Buttons.is_touch_mode();
+    return if (result.submitted) (if (modal_text) .changed else .submit) else if (result.changed) .changed else .none;
 }
 pub const SlotGridStyle = enum { pause, hotbar };
 pub const SlotGridOpts = struct {

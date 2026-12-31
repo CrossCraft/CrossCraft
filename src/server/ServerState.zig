@@ -7,6 +7,7 @@ const ServerConfig = @import("Config.zig");
 const Heartbeat = @import("Heartbeat.zig");
 const Backup = @import("Backup.zig");
 const Accounts = @import("Accounts.zig");
+const PlayerStore = @import("PlayerStore.zig");
 const Authentication = @import("Authentication.zig");
 const Commands = @import("Commands.zig");
 const plugins = @import("plugins/Plugins.zig");
@@ -116,6 +117,16 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
 
     try Accounts.init(alloc, engine.io, Server.save_dir, self.server_config.max_accounts);
     errdefer Accounts.deinit();
+    if (core.World.game_mode() == .survival_test) {
+        try PlayerStore.init(engine.io, Server.save_dir);
+        Server.on_load_survival = PlayerStore.load;
+        Server.on_save_survival = PlayerStore.save;
+    }
+    errdefer {
+        Server.on_load_survival = null;
+        Server.on_save_survival = null;
+        PlayerStore.deinit();
+    }
     try Authentication.init(
         alloc,
         self.server_config.auth,
@@ -157,7 +168,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer global_engine = null;
     install_signal_handlers();
 
-    log.info("Starting server on port {d}", .{ServerPort});
+    log.info("Starting server on port {d} ({s})", .{ ServerPort, core.World.game_mode().label() });
 
     try self.tcp.start(alloc, engine.io, .{
         .port = ServerPort,
@@ -278,6 +289,15 @@ fn route_gameplay(action: Server.GameplayAction) void {
             .z = b.z,
             .mode = b.mode,
             .block = b.block,
+            .slot = b.slot,
+        } }),
+        .consume_item => |c| host.enqueue(.{ .consume_item = .{
+            .handle = .{ .id = @intCast(c.client.id), .generation = c.client.generation },
+            .slot = c.slot,
+            .block = c.block,
+        } }),
+        .respawn => |r| host.enqueue(.{ .respawn = .{
+            .handle = .{ .id = @intCast(r.client.id), .generation = r.client.generation },
         } }),
     }
 }
@@ -398,6 +418,7 @@ fn heartbeat_loop(self: *ServerState, engine: *Engine) std.Io.Cancelable!void {
                 .port = ServerPort,
                 .users = users,
                 .max_players = Server.MaxPlayers,
+                .game_mode = core.World.game_mode(),
                 .salt = &self.directories[index].salt,
             };
             Heartbeat.send(engine.io, &client, endpoint, request) catch |err| switch (err) {
@@ -418,6 +439,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     log.info("Shutting down server...", .{});
 
     global_tcp = null;
+    Server.save_connected_survival();
     self.tcp.stop(null);
 
     if (self.plugin_manager) |manager| manager.deinit();
@@ -427,8 +449,11 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     Server.on_command = null;
     Server.on_player_join = null;
     Server.on_player_leave = null;
+    Server.on_load_survival = null;
+    Server.on_save_survival = null;
 
     Authentication.deinit();
+    PlayerStore.deinit();
     Accounts.deinit();
     // The compressor must finish the final world save before it shuts down.
     Server.deinit();

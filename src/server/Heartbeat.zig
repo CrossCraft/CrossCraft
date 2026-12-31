@@ -1,4 +1,5 @@
 const std = @import("std");
+const core = @import("core");
 const assert = std.debug.assert;
 const max_url_len = @import("Config.zig").max_heartbeat_url_len;
 const request_buffer_len = max_url_len + 384;
@@ -10,6 +11,7 @@ pub const RequestData = struct {
     port: u16,
     users: u32,
     max_players: u32,
+    game_mode: core.GameMode = .classic,
     salt: []const u8,
 };
 
@@ -57,8 +59,8 @@ pub fn build_url(endpoint: []const u8, data: RequestData, out: []u8) std.Io.Writ
     try writer.print("{s}{s}name=", .{ base, separator });
     try write_query_value(&writer, std.mem.trimEnd(u8, data.server_name, " \r\n"));
     try writer.print(
-        "&port={d}&users={d}&max={d}&public=True&version=7&salt={s}&software=CrossCraft%20Classic&web=False{s}",
-        .{ data.port, data.users, data.max_players, data.salt, fragment },
+        "&port={d}&users={d}&max={d}&public=True&version={d}&salt={s}&software=CrossCraft%20Classic&web=False{s}",
+        .{ data.port, data.users, data.max_players, @backingInt(data.game_mode), data.salt, fragment },
     );
     return writer.buffered();
 }

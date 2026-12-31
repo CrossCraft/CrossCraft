@@ -9,13 +9,13 @@
             .hash = "ZeeBuffer-0.2.0-RVIQu7v-AQACD5HRRz3Y9hfeI1FkL7VwGDN_DJfxVp_O",
         },
         .resources = .{
-            .url = "git+https://github.com/CrossCraft/CrossCraft-Resources#012365789ecc04e8d2518e61da236c97775eff07",
-            .hash = "N-V-__8AAJg6DAU2K0xxZTEB1PlPTOwMhclHwyCEPeFcdcKg",
+            .url = "git+https://github.com/CrossCraft/CrossCraft-Resources#8ccfb36e30d2526c7b1e2d93a43e5fec9bd523c1",
+            .hash = "N-V-__8AAE_GDgXfJ0WDRScIHfs9jNQKEj4Bw_XEGfhn0Ile",
             .lazy = true,
         },
         .engine = .{
-            .url = "git+https://github.com/AetherEngine/Aether#0aa461bbda4d5a5db0748dfee6b442cea39fe87b",
-            .hash = "Aether-0.1.0-cjG28u2OHACqBmOU_5LyNghbvvnVosLblspFYK_35YIB",
+            .url = "git+https://github.com/AetherEngine/Aether#38de2e55df36573b200d8bafc267e3c30c476a32",
+            .hash = "Aether-0.1.0-cjG28lvrHABz2Cjg7RvxIXWG7N9PWWuhJdUQaQBW5Ygg",
         },
         .zitrus = .{
             .url = "git+https://codeberg.org/GasInfinity/zitrus#35cb3ecddb5a7abf4051d731757e73a16da3e64c",
@@ -35,7 +35,8 @@
         "saves",
         "build.zig",
         "build.zig.zon",
-        "protocol.zb",
+        "classic.zb",
+        "survival_test.zb",
         "src",
         "tools",
         "web",

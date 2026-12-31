@@ -271,6 +271,7 @@ pub fn ClientType(comptime ae: type) type {
 
         pub const ui = struct {
             pub const pointer = ae.gfx != .headless and ae.platform != .psp and ae.platform != .nintendo_3ds;
+            pub const web_touch_exports = ae.platform == .wasm;
             pub const seed_controller_focus = ae.platform == .nintendo_3ds or ae.platform == .nintendo_switch;
             pub const title_exit_button = switch (ae.platform) {
                 .psp, .nintendo_3ds, .nintendo_switch => true,

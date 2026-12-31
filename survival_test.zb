@@ -1,0 +1,300 @@
+# CrossCraft Survival Test Protocol (Protocol 8)
+#
+# Built on Classic 0.30 (Protocol 7), reusing 0x00..0x0F and adding 0x10..0x1C
+#
+# Wire conventions:
+# - Positions (x, y, z): u16 fixed-point in 1/32 block units (same as Protocol 7).
+# - Angles (yaw, pitch): u8 in 1/256 full-turn units (same as Protocol 7).
+# - Velocities / knockback (vx, vy, vz, kb_*): i16 fixed-point in 1/1024 blocks/tick [-32, 32]
+# - Enum-backed fields on untrusted/extensible wire positions use u8 and are decoded Zig-side via `std.enums.fromInt` so malformed packets cannot panic
+# - Boolean flags are packed into u8 bitmasks
+
+protocol SurvivalTest {
+    endian: big,
+    version: 8,
+}
+
+states {
+    Connected = 0,
+}
+
+# -- Enums -----------------------------------------------------------------
+
+enum ClickMode : u8 {
+    destroy = 0,
+    create  = 1,
+}
+
+enum PlayerType : u8 {
+    normal = 0x00,
+    op     = 0x64,
+}
+
+enum EntityKind : u8 {
+    pig         = 0,
+    sheep       = 1,
+    zombie      = 2,
+    spider      = 3,
+    skeleton    = 4,
+    creeper     = 5,
+    fallen_item = 6,
+    primed_tnt  = 7,
+    arrow       = 8,
+}
+
+# One-shot visual/audio cues sent in EntityUpdate.event.
+enum EntityEvent : u8 {
+    none    = 0,
+    hurt    = 1,
+    death   = 2,
+    attack  = 3,
+    explode = 4,
+}
+
+enum DamageCause : u8 {
+    generic   = 0,
+    mob       = 1,
+    arrow     = 2,
+    explosion = 3,
+    fall      = 4,
+    drown     = 5,
+    lava      = 6,
+    mushroom     = 7,
+    out_of_world = 8,
+    player       = 9,
+}
+
+enum HitTarget : u8 {
+    entity = 0,
+    player = 1,
+}
+
+# -- Structs ---------------------------------------------------------------
+
+# Empty slots carry block = 0 (air) and count = 0. Max stack count is 99.
+struct InventorySlot {
+    block: u8,
+    count: u8,
+}
+
+# Full hotbar + arrow counter payload (reused on wire and in saves).
+struct Inventory {
+    slots:  [InventorySlot; 9],
+    arrows: u16,
+}
+
+# Authoritative survival vitals and score (reused on wire and in saves).
+# health: 0..20 (half-hearts), air: 0..10 (bubbles), score: kill score.
+struct PlayerStats {
+    health: u8,
+    air:    u8,
+    score:  u32,
+}
+
+# -- Reused Protocol 7 packets: Server-bound (Client -> Server) ------------
+
+packet PlayerIDToServer : Connected[0x00] -> Server {
+    protocol_version: u8,
+    username:         [u8; 64],
+    key:              [u8; 64],
+    extension:        u8,
+}
+
+packet SetBlockToServer : Connected[0x05] -> Server {
+    x:     u16,
+    y:     u16,
+    z:     u16,
+    mode:  u8,
+    block: u8,
+}
+
+packet PositionAndOrientationToServer : Connected[0x08] -> Server {
+    pid:   i8,
+    x:     u16,
+    y:     u16,
+    z:     u16,
+    yaw:   u8,
+    pitch: u8,
+}
+
+# -- Reused Protocol 7 packets: Client-bound (Server -> Client) ------------
+
+packet PlayerIDToClient : Connected[0x00] -> Client {
+    protocol_version: u8,
+    server_name:      [u8; 64],
+    server_motd:      [u8; 64],
+    user_type:        PlayerType,
+}
+
+packet Ping : Connected[0x01] -> Client {
+}
+
+packet LevelInitialize : Connected[0x02] -> Client {
+}
+
+packet LevelDataChunk : Connected[0x03] -> Client {
+    length:  u16,
+    data:    [u8; 1024],
+    percent: u8,
+}
+
+packet LevelFinalize : Connected[0x04] -> Client {
+    x: u16,
+    y: u16,
+    z: u16,
+}
+
+packet SetBlockToClient : Connected[0x06] -> Client {
+    x:     u16,
+    y:     u16,
+    z:     u16,
+    block: u8,
+}
+
+packet SpawnPlayer : Connected[0x07] -> Client {
+    pid:   i8,
+    name:  [u8; 64],
+    x:     u16,
+    y:     u16,
+    z:     u16,
+    yaw:   u8,
+    pitch: u8,
+}
+
+packet SetPositionOrientation : Connected[0x08] -> Client {
+    pid:   i8,
+    x:     u16,
+    y:     u16,
+    z:     u16,
+    yaw:   u8,
+    pitch: u8,
+}
+
+packet DespawnPlayer : Connected[0x0C] -> Client {
+    pid: i8,
+}
+
+# -- Reused Protocol 7 packets: Bidirectional ------------------------------
+
+packet Message : Connected[0x0D] -> Both {
+    pid:     i8,
+    message: [u8; 64],
+}
+
+# -- Reused Protocol 7 packets: Continued client-bound ---------------------
+
+packet DisconnectPlayer : Connected[0x0E] -> Client {
+    reason: [u8; 64],
+}
+
+packet UpdatePlayerType : Connected[0x0F] -> Client {
+    mode: PlayerType,
+}
+
+# -- Protocol 8 Survival Test: Client-bound (Server -> Client) -------------
+
+# Spawns any non-player entity (mobs, fallen items, primed TNT, arrows).
+# Per-kind interpretation of (flags, data, count):
+#   zombie / skeleton: flags bit 0 = has_helmet, bit 1 = has_chestplate; data = 0; count = 0
+#   sheep:             flags bit 0 = has_wool; data = 0; count = 0
+#   creeper:           flags bit 0 = swelling; data = fuse ticks; count = 0
+#   fallen_item:       flags = 0; data = block ID; count = stack count (1..99)
+#   primed_tnt:        flags = 0; data = fuse ticks (default 80); count = 0
+#   arrow:             flags bit 0 = from_player, bit 1 = in_ground; data = 0; count = 0
+#   pig / spider:      flags = 0; data = 0; count = 0
+packet SpawnEntity : Connected[0x10] -> Client {
+    entity_id: u16,
+    kind:      u8,
+    x:         u16,
+    y:         u16,
+    z:         u16,
+    yaw:       u8,
+    pitch:     u8,
+    vx:        i16,
+    vy:        i16,
+    vz:        i16,
+    flags:     u8,
+    data:      u8,
+    count:     u8,
+}
+
+packet DespawnEntity : Connected[0x11] -> Client {
+    entity_id: u16,
+}
+
+packet EntityPositionOrientation : Connected[0x12] -> Client {
+    entity_id: u16,
+    x:         u16,
+    y:         u16,
+    z:         u16,
+    yaw:       u8,
+    pitch:     u8,
+}
+
+packet EntityVelocity : Connected[0x13] -> Client {
+    entity_id: u16,
+    vx:        i16,
+    vy:        i16,
+    vz:        i16,
+}
+
+# Persistent entity state changes (same flags/data layout as SpawnEntity) plus an optional one-shot EntityEvent (hurt, death, attack, explode).
+packet EntityUpdate : Connected[0x14] -> Client {
+    entity_id: u16,
+    flags:     u8,
+    data:      u8,
+    event:     u8,
+}
+
+# Full hotbar + arrow counter snapshot for the local player.
+packet PlayerInventory : Connected[0x15] -> Client {
+    inventory: Inventory,
+}
+
+# Authoritative survival vitals and score for the local player.
+packet PlayerData : Connected[0x16] -> Client {
+    stats: PlayerStats,
+}
+
+# Separate server-sent damage event.
+# pid: -1 = local player, >= 0 = remote player (hurt flash/sound).
+# health: resulting HP after damage (0 indicates death).
+packet PlayerDamage : Connected[0x17] -> Client {
+    pid:    i8,
+    amount: u8,
+    health: u8,
+    cause:  u8,
+    kb_x:   i16,
+    kb_y:   i16,
+    kb_z:   i16,
+}
+
+# -- Protocol 8 Survival Test: Server-bound (Client -> Server) -------------
+
+# Melee hit against a mob/entity (target_kind = entity) or player (target_kind = player).
+packet HitEntityToServer : Connected[0x18] -> Server {
+    target_kind: u8,
+    target_id:   u16,
+}
+
+# Fires an arrow from the player's arrow counter along the given aim angles.
+packet FireArrowToServer : Connected[0x19] -> Server {
+    yaw:   u8,
+    pitch: u8,
+}
+
+# Consumes an edible block/item (e.g., brown/red mushroom) from a hotbar slot.
+packet ConsumeItemToServer : Connected[0x1A] -> Server {
+    slot:  u8,
+    block: u8,
+}
+
+# Requests respawn after death. Server responds with SetPositionOrientation (pid = -1), PlayerData, and PlayerInventory.
+packet RespawnToServer : Connected[0x1B] -> Server {
+}
+
+# Reports the active hotbar slot (0..8) so server-side placement/consumption
+# deducts from the exact slot when duplicate stacks exist.
+packet SelectSlotToServer : Connected[0x1C] -> Server {
+    slot: u8,
+}

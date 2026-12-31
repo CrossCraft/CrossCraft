@@ -255,6 +255,7 @@ cw_seed: [CreateWorld.SeedMax]u8,
 cw_seed_len: u8,
 cw_size: wd.WorldSize,
 cw_height: wd.WorldHeight,
+cw_game_mode: core.GameMode,
 cw_create_enabled: bool,
 
 dirt: *const Rendering.Texture,
@@ -285,7 +286,11 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         log.warn("bundled save import failed; continuing without archival world: {}", .{err});
     };
     if (build_options.embed_pack) {
-        engine.dirs.data.access(engine.io, "pack.zip", .{}) catch {
+        const needs_extract = blk: {
+            const st = engine.dirs.data.statFile(engine.io, "pack.zip", .{}) catch break :blk true;
+            break :blk st.size != embedded_pack.len;
+        };
+        if (needs_extract) {
             const file = engine.dirs.data.createFile(engine.io, "pack.zip", .{}) catch |err|
                 return menu_init_error("extract_pack_create", err);
             defer file.close(engine.io);
@@ -294,7 +299,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                 log.err("failed to extract pack.zip to data dir: {}", .{err});
                 return menu_init_error("extract_pack_write", err);
             };
-        };
+        }
     }
 
     Options.load(engine.io, engine.dirs.data);
@@ -357,6 +362,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.cw_seed_len = 0;
     self.cw_size = .normal;
     self.cw_height = .normal;
+    self.cw_game_mode = .classic;
     self.cw_create_enabled = false;
 
     ui_input.ensure_registered(&engine.input) catch |err|
@@ -845,6 +851,7 @@ fn prepare_batches(self: *@This(), _: *Engine) !void {
                 .seed_len = &self.cw_seed_len,
                 .size = &self.cw_size,
                 .height = &self.cw_height,
+                .game_mode = &self.cw_game_mode,
                 .max_world_volume = game_config.current().max_world_volume,
                 .create_enabled = self.cw_create_enabled,
             };
@@ -1120,6 +1127,7 @@ fn update_create_world(self: *@This(), engine: *Engine, in: *const ui_input.UiIn
         .seed_len = &self.cw_seed_len,
         .size = &self.cw_size,
         .height = &self.cw_height,
+        .game_mode = &self.cw_game_mode,
         .max_world_volume = game_config.current().max_world_volume,
         .create_enabled = self.cw_create_enabled,
     };
@@ -1147,11 +1155,12 @@ fn sw_select_row(self: *@This(), engine: *Engine, row: u8) void {
     }
 
     Session.mode = .singleplayer;
-    Session.set_username("Player");
+    Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
     Session.set_singleplayer_save(entry.path());
     Session.singleplayer_seed_override = null;
     Session.singleplayer_size = null;
     Session.singleplayer_height = null;
+    Session.singleplayer_game_mode = null;
     LoadState.transition_here(engine);
 }
 
@@ -1179,11 +1188,12 @@ fn create_world(self: *@This(), engine: *Engine) void {
     }
 
     Session.mode = .singleplayer;
-    Session.set_username("Player");
+    Session.set_username(AuthStore.current.crosscraft_username() orelse "Player");
     Session.set_singleplayer_save(result.path);
     Session.singleplayer_seed_override = Session.seed_from_text(self.cw_seed[0..self.cw_seed_len]);
     Session.singleplayer_size = self.cw_size;
     Session.singleplayer_height = self.cw_height;
+    Session.singleplayer_game_mode = self.cw_game_mode;
     LoadState.transition_here(engine);
 }
 
@@ -1277,6 +1287,7 @@ fn enter_select_world(self: *@This(), engine: *Engine) void {
     Session.singleplayer_seed_override = null;
     Session.singleplayer_size = null;
     Session.singleplayer_height = null;
+    Session.singleplayer_game_mode = null;
     self.active_screen = .select_world;
     self.sw_ui_state.open(ui_input.seed_focus_on_open());
 }
@@ -1284,6 +1295,7 @@ fn enter_select_world(self: *@This(), engine: *Engine) void {
 fn enter_create_world(self: *@This(), engine: *Engine) void {
     seed_create_world_name(self, engine);
     self.cw_seed_len = 0;
+    self.cw_game_mode = .classic;
     self.sw_delete_mode = false;
     self.refresh_create_world_available(engine);
     self.active_screen = .create_world;
@@ -1375,7 +1387,7 @@ fn begin_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *const ui
 
 fn draw_corner_labels(self: *@This()) void {
     self.font_batcher.add_text(&.{
-        .str = "CrossCraft Classic v1.2.1",
+        .str = "CrossCraft Classic v1.3-st-pre1",
         .pos_x = 2,
         .pos_y = 2,
         .color = Colors.gray_fg,

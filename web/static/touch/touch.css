@@ -1,0 +1,105 @@
+#touch {
+  --btn-size: 90px;
+  --btn-gap: 16px;
+  --stick-size: 204px;
+  --knob-size: 84px;
+  --edge-left: max(18px, env(safe-area-inset-left));
+  --edge-right: max(18px, env(safe-area-inset-right));
+  --edge-top: max(14px, env(safe-area-inset-top));
+  --edge-bottom: max(18px, env(safe-area-inset-bottom));
+
+  position: fixed;
+  inset: 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#touch[hidden] {
+  display: none;
+}
+
+#touch img {
+  position: absolute;
+  box-sizing: border-box;
+  width: var(--btn-size);
+  height: var(--btn-size);
+  padding: 16px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.42);
+  opacity: 0.82;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+  transition: transform 60ms ease, opacity 60ms ease, background-color 60ms ease;
+}
+
+#touch img.pressed {
+  opacity: 1;
+  background: rgb(255 255 255 / 0.28);
+  transform: scale(0.94);
+}
+
+#touch #ring {
+  left: var(--edge-left);
+  bottom: var(--edge-bottom);
+  width: var(--stick-size);
+  height: var(--stick-size);
+  padding: 0;
+}
+
+#touch #knob {
+  left: calc(var(--edge-left) + (var(--stick-size) - var(--knob-size)) / 2);
+  bottom: calc(var(--edge-bottom) + (var(--stick-size) - var(--knob-size)) / 2);
+  width: var(--knob-size);
+  height: var(--knob-size);
+  padding: 0;
+  background: none;
+  pointer-events: none;
+  transition: none;
+}
+
+#pause {
+  top: var(--edge-top);
+  right: var(--edge-right);
+}
+
+#inventory {
+  top: var(--edge-top);
+  right: calc(var(--edge-right) + var(--btn-size) + var(--btn-gap));
+}
+
+#descend {
+  right: var(--edge-right);
+  bottom: var(--edge-bottom);
+}
+
+#jump {
+  right: var(--edge-right);
+  bottom: calc(var(--edge-bottom) + var(--btn-size) + var(--btn-gap));
+}
+
+#place {
+  right: calc(var(--edge-right) + var(--btn-size) + var(--btn-gap));
+  bottom: var(--edge-bottom);
+}
+
+#break {
+  right: calc(var(--edge-right) + var(--btn-size) + var(--btn-gap));
+  bottom: calc(var(--edge-bottom) + var(--btn-size) + var(--btn-gap));
+}
+
+@media (max-height: 450px), (max-width: 720px) {
+  #touch {
+    --btn-size: 75px;
+    --btn-gap: 14px;
+    --stick-size: 168px;
+    --knob-size: 69px;
+  }
+
+  #touch img {
+    padding: 13px;
+  }
+}

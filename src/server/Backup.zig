@@ -311,6 +311,7 @@ fn tick_once(self: *Backup, io: std.Io) void {
 
     if (core.World.saver.save_in_progress()) return;
 
+    core.Server.save_connected_survival();
     core.World.save();
     core.World.wait_for_save();
     self.last_save_ms = now_ms;

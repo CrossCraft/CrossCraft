@@ -30,6 +30,7 @@ const Colors = @import("../graphics/Color.zig");
 const ui_input = @import("../ui/input.zig");
 const InventoryUi = @import("../ui/screens/Inventory.zig");
 const PauseMenu = @import("../ui/screens/PauseMenu.zig");
+const GameOver = @import("../ui/screens/GameOver.zig");
 const OptionsScreen = @import("../ui/screens/Options.zig");
 const ControlsScreen = @import("../ui/screens/Controls.zig");
 const DumpWorldScreen = @import("../ui/screens/DumpWorld.zig");
@@ -80,6 +81,7 @@ iso_blocks: IsoBlockDrawer,
 hud_prepared: ?UiDrawList.Prepared = null,
 inventory_prepared: ?UiDrawList.Prepared = null,
 pause_prepared: ?UiDrawList.Prepared = null,
+game_over_prepared: ?UiDrawList.Prepared = null,
 inventory_open: bool,
 inventory_slot: u8,
 inventory_ui_state: UiState,
@@ -87,6 +89,7 @@ inventory_repeat: ui_input.Repeat,
 inventory_blocks: [core.blocks.InventorySlots]core.blocks.Block,
 player_list: PlayerList,
 chat: Chat,
+game_mode: World.GameMode,
 social_mode: bool,
 mp_fly_unlocked: bool,
 selection: SelectionOutline,
@@ -98,8 +101,10 @@ prev_selected_slot: u8,
 report_timer: f32,
 hud_hidden: bool,
 paused: bool,
+dead: bool,
 pause_screen: PauseScreen,
 pause_ui_state: UiState,
+game_over_ui_state: UiState,
 pause_options_ui_state: UiState,
 pause_controls_ui_state: UiState,
 pause_dump_ui_state: UiState,
@@ -109,6 +114,7 @@ pause_controls_status: ControlsScreen.Status,
 dump_world_name: [DumpWorldScreen.NameMax]u8,
 dump_world_name_len: u8,
 pause_ui_repeat: ui_input.Repeat,
+game_over_ui_repeat: ui_input.Repeat,
 pause_batcher: SpriteBatcher,
 inited: bool,
 
@@ -118,9 +124,11 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.game_over_prepared = null;
     self.lan = .{};
     self.mp_read_thread = null;
     self.compressor_started = false;
+    self.game_mode = World.game_mode();
     const gameplay_set = try bindings.init(&engine.input);
     try engine.input.push_context(&.{
         .name = "gameplay",
@@ -139,7 +147,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
                 &self.fake_conn.connected,
             ) orelse return error.ServerFull;
 
-            self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer);
+            self.conn.init(&self.fake_conn.client_reader, &self.fake_conn.client_writer, self.game_mode);
             self.conn.apply_block_changes = false;
 
             try self.conn.join(Session.username(), "");
@@ -154,7 +162,7 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
             defer caps.networking.end_connect_setup();
 
             // LoadState consumed the handshake through LevelFinalize.
-            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface);
+            self.conn.init(&Session.mp_reader.interface, &Session.mp_writer.interface, self.game_mode);
             Session.mp_connected.store(true, .release);
 
             // Install recipients before the read loop can dispatch their packets.
@@ -182,32 +190,34 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         .singleplayer => &self.fake_conn.client_writer,
         .multiplayer => &Session.mp_writer.interface,
     };
-    if (self.conn.take_position()) |pose| {
-        try self.player.init(
-            @as(f32, @floatFromInt(pose.x)) / 32.0,
-            @as(f32, @floatFromInt(pose.y)) / 32.0,
-            @as(f32, @floatFromInt(pose.z)) / 32.0,
-            player_writer,
-        );
-        self.player.apply_server_position(pose);
-    } else {
-        // Handshake has not landed yet. Fall back to the world center at
-        // eye-level-ish rather than a fixed position, so tiny worlds do not
-        // start on their edge; the spawn packet corrects this on arrival.
-        const dims = World.provider.dims();
-        try self.player.init(
-            @as(f32, @floatFromInt(dims.length / 2)),
-            @as(f32, @floatFromInt(dims.height - 20)),
-            @as(f32, @floatFromInt(dims.depth / 2)),
-            player_writer,
-        );
+    // Fall back to the world center if the handshake has not landed yet;
+    // queued spawn/position events immediately overwrite this when present.
+    const dims = World.provider.dims();
+    try self.player.init(
+        @as(f32, @floatFromInt(dims.length / 2)),
+        @as(f32, @floatFromInt(dims.height - 20)),
+        @as(f32, @floatFromInt(dims.depth / 2)),
+        player_writer,
+        self.game_mode,
+    );
+    while (self.conn.pop_player_event()) |ev| {
+        switch (ev) {
+            .position => |pose| self.player.apply_server_position(pose),
+            .survival_data => |stats| self.player.apply_survival_data(stats),
+            .survival_inventory => |inv| self.player.apply_survival_inventory(inv),
+            .damage => |dmg| if (dmg.pid == -1) self.player.apply_damage(dmg),
+        }
     }
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
 
     const render_alloc = engine.allocator(.render);
     self.render_alloc = render_alloc;
 
-    try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    if (self.game_mode == .survival_test) {
+        try ResourcePack.apply_tex_set(&.{ .font, .gui, .icons, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    } else {
+        try ResourcePack.apply_tex_set(&.{ .font, .gui, .terrain, .clouds, .water_still, .lava_still, .char, .glyphs, .rain, .particles });
+    }
 
     // Allocate persistent UI and overlay resources before chunk warmup so they
     // live at the base of the render pool and cannot OOM when first opened.
@@ -230,9 +240,13 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer self.inventory_ui_state.deinit();
 
     self.inventory_repeat = .{};
-    var inv_i: u8 = 0;
-    while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
-        self.inventory_blocks[inv_i] = blocks.inventory_block(inv_i);
+    if (self.game_mode == .survival_test) {
+        @memset(&self.inventory_blocks, .air);
+    } else {
+        var inv_i: u8 = 0;
+        while (inv_i < blocks.InventorySlots) : (inv_i += 1) {
+            self.inventory_blocks[inv_i] = blocks.inventory_block(inv_i);
+        }
     }
     if (Session.mode == .singleplayer) {
         self.player_list = PlayerList.init();
@@ -252,11 +266,17 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
     errdefer self.pause_batcher.deinit();
 
     self.paused = false;
+    self.dead = false;
     self.pause_screen = .main;
     self.pause_ui_repeat = .{};
+    self.game_over_ui_repeat = .{};
     self.pause_ui_state = .{};
     try self.pause_ui_state.init_storage(render_alloc);
     errdefer self.pause_ui_state.deinit();
+
+    self.game_over_ui_state = .{};
+    try self.game_over_ui_state.init_storage(render_alloc);
+    errdefer self.game_over_ui_state.deinit();
 
     self.pause_options_ui_state = .{};
     try self.pause_options_ui_state.init_storage(render_alloc);
@@ -371,11 +391,14 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
     if (self.hud_prepared) |*prepared| prepared.deinit();
     if (self.inventory_prepared) |*prepared| prepared.deinit();
     if (self.pause_prepared) |*prepared| prepared.deinit();
+    if (self.game_over_prepared) |*prepared| prepared.deinit();
     self.hud_prepared = null;
     self.inventory_prepared = null;
     self.pause_prepared = null;
+    self.game_over_prepared = null;
     self.inventory_ui_state.deinit();
     self.pause_ui_state.deinit();
+    self.game_over_ui_state.deinit();
     self.pause_options_ui_state.deinit();
     self.pause_controls_ui_state.deinit();
     self.pause_dump_ui_state.deinit();
@@ -400,6 +423,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
 
 fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
+    if (!self.player.is_dead()) self.player.send_position(Session.mode == .multiplayer);
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
         Server.tick();
@@ -409,7 +433,6 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
         try self.ensure_sp_compressor_started(engine);
     }
     ResourcePack.tick_animations();
-    send_player_position(&self.player);
 }
 
 fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
@@ -420,44 +443,6 @@ fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
     // and initial memory report have completed.
     try CompressWorker.start("world_compress");
     self.compressor_started = true;
-}
-
-fn send_player_position(player: *Player) void {
-    const eye_y = player.pos_y + collision.EyeHeight;
-    const x_fp: u16 = fp_coord(player.pos_x);
-    const y_fp: u16 = fp_coord(eye_y);
-    const z_fp: u16 = fp_coord(player.pos_z);
-
-    // Camera yaw is CCW; Classic yaw is CW with the same zero point.
-    const yaw_u8 = angle_to_classic_u8(-player.camera.yaw);
-    const pitch_u8 = angle_to_classic_u8(player.camera.pitch);
-
-    // Retry buffered chat/block packets after PSP ENOBUFS before adding newer positions.
-    if (Session.mode == .multiplayer and Session.mp_writer.interface.end > 0) {
-        player.writer.flush() catch {};
-        return;
-    }
-
-    proto.send_position_to_server(player.writer, -1, x_fp, y_fp, z_fp, yaw_u8, pitch_u8) catch return;
-    player.writer.flush() catch {};
-}
-
-fn fp_coord(v: f32) u16 {
-    const scaled = v * 32.0;
-    if (scaled < 0.0) return 0;
-    if (scaled > 65535.0) return 65535;
-    return @intFromFloat(scaled);
-}
-
-fn angle_to_classic_u8(angle: f32) u8 {
-    const tau: f32 = std.math.tau;
-    var normalized = angle;
-    while (normalized < 0.0) normalized += tau;
-    while (normalized >= tau) normalized -= tau;
-    const scaled = normalized * (256.0 / tau);
-    if (scaled <= 0.0) return 0;
-    if (scaled >= 255.0) return 255;
-    return @intFromFloat(scaled);
 }
 
 fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
@@ -473,7 +458,7 @@ fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
 fn update_pause_menu(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) !bool {
     var list: UiDrawList = .{};
     var ui = begin_game_ui(self, &list, &self.pause_ui_state, in, PauseMenu.LayerBase);
-    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
+    const action = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active, self.game_mode);
     ui.end();
 
     switch (action) {
@@ -631,6 +616,7 @@ fn try_dump_world(self: *@This()) bool {
 
 fn toggle_lan(self: *@This(), engine: *Engine) void {
     if (comptime !caps.networking.multiplayer) return;
+    if (self.game_mode == .survival_test) return;
     assert(Session.mode == .singleplayer);
 
     if (self.lan.active) {
@@ -754,8 +740,35 @@ fn close_pause(self: *@This(), engine: *Engine) void {
     ControlsScreen.cancel_capture(&engine.input, pause_controls_ctx(self));
 }
 
+fn open_game_over(self: *@This(), engine: *Engine) void {
+    if (self.dead) return;
+    if (self.paused) close_pause(self, engine);
+    if (self.inventory_open) close_inventory(self, engine);
+    if (self.chat.open) self.chat.close_overlay(&engine.input, &self.player);
+    self.social_mode = false;
+    self.dead = true;
+    self.game_over_ui_repeat = .{};
+    self.game_over_ui_state.open(ui_input.seed_focus_on_open());
+    engine.input.push_context(&.{
+        .name = "game_over",
+        .cursor_mode = .visible,
+        .actions = ui_input.menu_set(),
+        .consumes_text = true,
+    }) catch {};
+}
+
+fn close_game_over(self: *@This(), engine: *Engine) void {
+    if (!self.dead) return;
+    self.dead = false;
+    _ = engine.input.pop_context() catch {};
+    bindings.refresh_active_context(&engine.input) catch |err| log.warn("failed to refresh gameplay controls: {}", .{err});
+    self.player.look_delta = .{ 0, 0 };
+    self.player.gameplay_was_active = false;
+    self.game_over_ui_state.cancel_active_text();
+}
+
 fn open_inventory(self: *@This(), engine: *Engine) void {
-    if (self.inventory_open) return;
+    if (self.inventory_open or self.game_mode == .survival_test) return;
     self.inventory_open = true;
     self.inventory_slot = if (self.player.selected_slot < blocks.InventoryFilled)
         self.player.selected_slot
@@ -783,6 +796,7 @@ fn close_inventory(self: *@This(), engine: *Engine) void {
 }
 
 fn update_inventory_tree(self: *@This(), engine: *Engine, in: *const ui_input.UiInput) void {
+    assert(self.game_mode != .survival_test);
     var list: UiDrawList = .{};
     var ui = begin_game_ui(self, &list, &self.inventory_ui_state, in, InventoryUi.LayerBase);
     const action = InventoryUi.run(&ui, self.inventory_blocks[0..], &self.inventory_slot);
@@ -791,7 +805,11 @@ fn update_inventory_tree(self: *@This(), engine: *Engine, in: *const ui_input.Ui
         .none => {},
         .select => {
             assert(self.player.selected_slot < Player.HotbarSlots);
-            self.player.hotbar[self.player.selected_slot] = blocks.inventory_block(self.inventory_slot);
+            const block = blocks.inventory_block(self.inventory_slot);
+            self.player.hotbar[self.player.selected_slot] = .{
+                .block = block,
+                .count = if (block.is_air()) 0 else 1,
+            };
             close_inventory(self, engine);
         },
         .back => close_inventory(self, engine),
@@ -814,7 +832,20 @@ fn begin_game_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *con
 fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
 
-    if (self.conn.take_position()) |pose| self.player.apply_server_position(pose);
+    while (self.conn.pop_player_event()) |ev| {
+        switch (ev) {
+            .position => |pose| self.player.apply_server_position(pose),
+            .survival_data => |stats| self.player.apply_survival_data(stats),
+            .survival_inventory => |inv| self.player.apply_survival_inventory(inv),
+            .damage => |dmg| if (dmg.pid == -1) self.player.apply_damage(dmg),
+        }
+    }
+
+    if (!self.dead and self.player.is_dead()) {
+        open_game_over(self, engine);
+    } else if (self.dead and !self.player.is_dead()) {
+        close_game_over(self, engine);
+    }
 
     // Controller Select/Back toggles the social overlay (player list + chat
     // cursor). Keyboard Tab still uses the Classic hold-to-show player list.
@@ -833,13 +864,15 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         }
     }
 
-    const active_repeat = if (self.paused)
+    const active_repeat = if (self.dead)
+        &self.game_over_ui_repeat
+    else if (self.paused)
         &self.pause_ui_repeat
     else
         &self.inventory_repeat;
     const ui_in = ui_input.build_frame(&engine.input, dt, active_repeat);
 
-    const can_open_pause = !self.paused and !self.chat.open and !self.inventory_open;
+    const can_open_pause = !self.dead and !self.paused and !self.chat.open and !self.inventory_open;
     var just_opened_pause = false;
     if (focus_lost_this_frame(&engine.input) and can_open_pause) {
         open_pause(self, engine);
@@ -853,7 +886,35 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         open_pause(self, engine);
         just_opened_pause = true;
     }
-    if (self.paused) {
+    if (self.dead) {
+        var list: UiDrawList = .{};
+        var ui = begin_game_ui(self, &list, &self.game_over_ui_state, &ui_in, GameOver.LayerBase);
+        const score: u32 = if (self.player.survival) |s| s.data.score else 0;
+        const action = GameOver.run(&ui, score, Session.mode == .singleplayer);
+        ui.end();
+        switch (action) {
+            .none => {},
+            .respawn => {
+                proto.send_respawn_to_server(self.player.writer) catch {};
+                self.player.writer.flush() catch {};
+                if (Session.mode == .singleplayer) Server.drain_local_packets();
+            },
+            .quit => {
+                self.dead = false;
+                self.player.look_delta = .{ 0, 0 };
+                self.game_over_ui_state.cancel_active_text();
+                MenuState.transition_here(engine);
+                return;
+            },
+        }
+        self.player.inventory_toggle_pending = false;
+        self.player.hud_toggle_pending = false;
+        self.player.rain_toggle_pending = false;
+        self.player.chat_open_pending = false;
+        self.player.chat_cmd_pending = false;
+        self.player.clear_fly_tap_state();
+        self.player.update(&engine.input, dt);
+    } else if (self.paused) {
         if (!just_opened_pause) {
             switch (self.pause_screen) {
                 .main => {
@@ -918,6 +979,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         // Player physics keep ticking with overlays open (matching
         // Classic); the masked ActionSet zeroes input.
         self.player.update(&engine.input, dt);
+        if (Session.mode == .singleplayer) Server.drain_local_packets();
         if (self.player.selected) |hit| {
             const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) try self.selection.update(block_id.bounds());
@@ -942,8 +1004,9 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     }
 
     if (!self.paused) {
-        const slot_block = self.player.hotbar[self.player.selected_slot];
-        self.held.update(dt, slot_block, player_in_shadow(&self.player));
+        const slot = self.player.hotbar[self.player.selected_slot];
+        const slot_block: core.blocks.Block = if (slot.count == 0) .air else slot.block;
+        self.held.update(dt, slot_block, player_in_shadow(&self.player), &self.player.camera);
 
         if (self.player.selected_slot != self.prev_selected_slot) {
             self.prev_selected_slot = self.player.selected_slot;
@@ -969,6 +1032,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
 
 fn handle_fly_tap(self: *@This()) void {
     const event = self.player.consume_fly_tap_event() orelse return;
+    if (self.game_mode == .survival_test) return;
 
     switch (Session.mode) {
         .singleplayer => {
@@ -1035,12 +1099,31 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
         });
     }
 
+    Buttons.note_input_mode(engine.input.last_input_mode());
     const tooltips_on = PromptStrip.enabled() and !self.hud_hidden;
     const show_glyphs = tooltips_on and !self.paused and !self.inventory_open;
     const hud_y_shift: i16 = if (tooltips_on) Buttons.strip_height() else 0;
 
     if (!self.hud_hidden) {
-        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), self.inventory_open, hud_y_shift);
+        if (!self.dead and !self.paused) {
+            const flash_alpha = self.player.hurt_flash_alpha();
+            if (flash_alpha > 0) {
+                const screen = Screen.logical_rect();
+                hud_list.add_sprite(&.{
+                    .texture = &Rendering.Texture.Default,
+                    .pos_offset = .{ .x = 0, .y = 0 },
+                    .pos_extent = .{ .x = screen.x1, .y = screen.y1 },
+                    .tex_offset = .{ .x = 0, .y = 0 },
+                    .tex_extent = .{ .x = 1, .y = 1 },
+                    .color = Color.rgba(220, 20, 20, flash_alpha),
+                    .layer = 1,
+                    .reference = .top_left,
+                    .origin = .top_left,
+                });
+            }
+        }
+        const icons: ?*const Rendering.Texture = if (self.game_mode == .survival_test) ResourcePack.get_tex(.icons) else null;
+        self.player.draw_ui_into(&hud_list, ResourcePack.get_tex(.gui), icons, self.inventory_open or self.dead, hud_y_shift);
     }
     if (self.inventory_open) {
         var inv_list: UiDrawList = .{};
@@ -1059,7 +1142,7 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     self.chat.draw_into(&engine.input, &hud_list, &self.font_batcher, hud_y_shift);
 
     if (self.hotbar_tooltip_timer > 0 and !self.inventory_open and !self.hud_hidden) {
-        const block = self.player.hotbar[self.player.selected_slot];
+        const block = self.player.hotbar[self.player.selected_slot].block;
         const name = block.display_name();
         if (name.len > 0) {
             const alpha: u8 = if (self.hotbar_tooltip_timer >= 0.5)
@@ -1070,10 +1153,18 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
                 255
             else
                 @intFromFloat(self.hotbar_tooltip_timer / 0.5 * 255.0);
+            var tooltip_y: i16 = -26 - hud_y_shift;
+            if (self.game_mode == .survival_test) {
+                const bubbles = if (self.player.survival) |s|
+                    self.player.is_underwater() or s.data.air < World.SurvivalState.max_air
+                else
+                    false;
+                tooltip_y = if (bubbles) -46 - hud_y_shift else -36 - hud_y_shift;
+            }
             hud_list.add_text(&.{
                 .str = name,
                 .pos_x = 0,
-                .pos_y = -26 - hud_y_shift,
+                .pos_y = tooltip_y,
                 .color = Color.rgba(255, 255, 255, alpha),
                 .shadow_color = Color.rgba(50, 50, 50, shadow_alpha),
                 .spacing = 0,
@@ -1093,15 +1184,27 @@ fn prepare_ui_batches(self: *@This(), engine: *Engine) !void {
     try self.font_batcher.update();
 
     self.pause_batcher.clear();
+    if (self.dead) {
+        draw_overlay_dim(self, Color.rgba(120, 20, 20, 145), GameOver.DimLayer);
+        var none: ui_input.UiInput = .{};
+        var list: UiDrawList = .{};
+        var ui = begin_game_ui(self, &list, &self.game_over_ui_state, &none, GameOver.LayerBase);
+        const score: u32 = if (self.player.survival) |s| s.data.score else 0;
+        _ = GameOver.run(&ui, score, Session.mode == .singleplayer);
+        ui.end();
+        try list.prepare_into(&self.game_over_prepared, &self.font_batcher, null);
+        try self.pause_batcher.update();
+        return;
+    }
     if (!self.paused) return;
 
-    draw_pause_dim(self);
+    draw_overlay_dim(self, Color.rgba(0, 0, 0, 160), PauseMenu.DimLayer);
     var none: ui_input.UiInput = .{};
     switch (self.pause_screen) {
         .main => {
             var list: UiDrawList = .{};
             var ui = begin_game_ui(self, &list, &self.pause_ui_state, &none, PauseMenu.LayerBase);
-            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active);
+            _ = PauseMenu.run(&ui, Session.mode == .singleplayer, self.lan.active, self.game_mode);
             ui.end();
             try list.prepare_into(&self.pause_prepared, &self.font_batcher, null);
         },
@@ -1197,7 +1300,7 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
     self.world.draw_fluid_pass(&world);
 
     if (!self.hud_hidden) {
-        self.held.draw(ResourcePack.get_tex(.terrain), &self.player.camera, &world);
+        self.held.draw(ResourcePack.get_tex(.terrain), ResourcePack.get_tex(.char), &self.player.camera, &world);
     }
 
     // UI layers stack in draw order: sprite, block-icon, then text. Without depth testing they need no depth clear between them.
@@ -1207,13 +1310,16 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
     if (self.inventory_prepared) |*prepared| prepared.draw(&hud);
     if (self.hud_prepared) |*prepared| prepared.draw(&hud);
 
-    if (self.paused) {
+    if (self.dead) {
+        self.pause_batcher.draw(&hud);
+        if (self.game_over_prepared) |*prepared| prepared.draw(&hud);
+    } else if (self.paused) {
         self.pause_batcher.draw(&hud);
         if (self.pause_prepared) |*prepared| prepared.draw(&hud);
     }
 }
 
-fn draw_pause_dim(self: *@This()) void {
+fn draw_overlay_dim(self: *@This(), color: Color, layer: u8) void {
     const screen = Screen.logical_rect();
 
     self.pause_batcher.add_sprite(&.{
@@ -1222,8 +1328,8 @@ fn draw_pause_dim(self: *@This()) void {
         .pos_extent = .{ .x = screen.x1, .y = screen.y1 },
         .tex_offset = .{ .x = 0, .y = 0 },
         .tex_extent = .{ .x = 1, .y = 1 },
-        .color = Color.rgba(0, 0, 0, 160),
-        .layer = PauseMenu.DimLayer,
+        .color = color,
+        .layer = layer,
         .reference = .top_left,
         .origin = .top_left,
     });
@@ -1248,12 +1354,14 @@ fn draw_hud_prompts(self: *@This(), list: *UiDrawList) void {
         buf[n] = Prompts.cancel();
         n += 1;
     } else {
-        buf[n] = Prompts.inventory();
-        n += 1;
+        if (self.game_mode != .survival_test) {
+            buf[n] = Prompts.inventory();
+            n += 1;
+        }
         if (self.player.selected) |hit| {
             const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) {
-                if (hit.has_place) {
+                if (hit.has_place and !self.player.hotbar[self.player.selected_slot].block.is_air()) {
                     buf[n] = Prompts.place();
                     n += 1;
                 }

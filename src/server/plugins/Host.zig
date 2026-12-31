@@ -46,6 +46,15 @@ pub const Action = union(enum) {
         z: u16,
         mode: u8,
         block: u8,
+        slot: u8 = 0,
+    },
+    consume_item: struct {
+        handle: Server.PlayerHandle,
+        slot: u8,
+        block: u8,
+    },
+    respawn: struct {
+        handle: Server.PlayerHandle,
     },
     command: struct {
         handle: ?Server.PlayerHandle,
@@ -110,6 +119,20 @@ pub fn enqueue(self: *Host, action: Action) void {
                 return;
             }
         },
+        .consume_item => |c| {
+            assert(c.handle.id < Server.MaxPlayers);
+            if (self.pending_per_slot[c.handle.id] >= per_player_capacity) {
+                self.mutex.unlock(Server.io);
+                return;
+            }
+        },
+        .respawn => |r| {
+            assert(r.handle.id < Server.MaxPlayers);
+            if (self.pending_per_slot[r.handle.id] >= per_player_capacity) {
+                self.mutex.unlock(Server.io);
+                return;
+            }
+        },
         .command => |c| {
             const full = if (c.handle) |handle|
                 self.pending_per_slot[handle.id] >= per_player_capacity
@@ -140,6 +163,8 @@ pub fn enqueue(self: *Host, action: Action) void {
     switch (action) {
         .position => |p| self.pending_per_slot[p.handle.id] += 1,
         .set_block => |b| self.pending_per_slot[b.handle.id] += 1,
+        .consume_item => |c| self.pending_per_slot[c.handle.id] += 1,
+        .respawn => |r| self.pending_per_slot[r.handle.id] += 1,
         .command => |c| if (c.handle) |handle| {
             self.pending_per_slot[handle.id] += 1;
         } else {
@@ -171,6 +196,8 @@ fn pop(self: *Host) ?Action {
     switch (action) {
         .position => |p| self.pending_per_slot[p.handle.id] -= 1,
         .set_block => |b| self.pending_per_slot[b.handle.id] -= 1,
+        .consume_item => |c| self.pending_per_slot[c.handle.id] -= 1,
+        .respawn => |r| self.pending_per_slot[r.handle.id] -= 1,
         .command => |c| if (c.handle) |handle| {
             self.pending_per_slot[handle.id] -= 1;
         } else {
@@ -223,6 +250,14 @@ fn dispatch(self: *Host, action: Action) void {
             }
         },
         .set_block => |b| self.dispatch_set_block(b),
+        .consume_item => |c| {
+            const client = self.resolve(c.handle) orelse return;
+            client.apply_consume_item(c.slot, c.block);
+        },
+        .respawn => |r| {
+            const client = self.resolve(r.handle) orelse return;
+            client.apply_respawn();
+        },
         .command => |c| {
             if (c.handle) |handle| {
                 const client = self.resolve(handle) orelse return;
@@ -263,7 +298,7 @@ fn dispatch_set_block(self: *Host, b: @FieldType(Action, "set_block")) void {
                 .z = b.z,
                 .mode = b.mode,
                 .block = b.block,
-            });
+            }, b.slot);
             plugins.end_edit();
             return;
         }
@@ -274,7 +309,7 @@ fn dispatch_set_block(self: *Host, b: @FieldType(Action, "set_block")) void {
             .z = b.z,
             .mode = b.mode,
             .block = b.block,
-        });
+        }, b.slot);
         return;
     }
 

@@ -20,6 +20,8 @@ pub const CreateName = SaveName.Create;
 const fmt_mod = @import("world/SaveFormat.zig");
 const Math = @import("math");
 pub const SaveFormat = fmt_mod.SaveFormat;
+pub const GameMode = @import("game_mode.zig").GameMode;
+pub const SurvivalState = @import("game_mode.zig").SurvivalState;
 const BlockChangeSink = WorldSimulation.BlockChangeSink;
 
 const Block = blocks.Block;
@@ -150,6 +152,7 @@ pub fn init(
     max_gen_volume: usize,
     seed: u64,
     format: SaveFormat,
+    initial_game_mode: GameMode,
     storage_mode: StorageMode,
 ) !void {
     assert(max_load_volume >= wd.from_presets(.tiny, .normal).volume());
@@ -175,6 +178,8 @@ pub fn init(
 
     try init_empty(allocator, io, save_dir, save_file_name, load_geometry, seed, format, storage_mode);
     errdefer deinit_components();
+    provider.meta().game_mode = initial_game_mode;
+    provider.meta().survival = if (initial_game_mode == .survival_test) .{} else null;
 
     try install_local_simulation(allocator, seed);
 
@@ -290,6 +295,10 @@ pub fn sponge_absorb(sink: BlockChangeSink, cx: u16, cy: u16, cz: u16) void {
 
 pub fn sponge_release(cx: u16, cy: u16, cz: u16) void {
     sim.?.sponge_release(&provider, cx, cy, cz);
+}
+
+pub fn game_mode() GameMode {
+    return provider.meta_const().game_mode;
 }
 
 pub fn save() void {

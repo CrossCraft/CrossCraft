@@ -78,16 +78,21 @@ pub const Reach: f32 = 5.0;
 
 pub const HotbarSlots: u8 = 9;
 
-const DefaultHotbar: [HotbarSlots]Block = .{
-    .stone,
-    .cobblestone,
-    .brick,
-    .dirt,
-    .planks,
-    .log,
-    .leaves,
-    .glass,
-    .slab,
+pub const HotbarSlot = struct {
+    block: Block = .air,
+    count: u8 = 0,
+};
+
+const DefaultHotbar: [HotbarSlots]HotbarSlot = .{
+    .{ .block = .stone, .count = 1 },
+    .{ .block = .cobblestone, .count = 1 },
+    .{ .block = .brick, .count = 1 },
+    .{ .block = .dirt, .count = 1 },
+    .{ .block = .planks, .count = 1 },
+    .{ .block = .log, .count = 1 },
+    .{ .block = .leaves, .count = 1 },
+    .{ .block = .glass, .count = 1 },
+    .{ .block = .slab, .count = 1 },
 };
 
 const HotbarTexX: i16 = 0;
@@ -101,8 +106,69 @@ const HotbarSlotStride: i16 = 20;
 // Keep HUD quads away from the PSP depth edge.
 const HotbarBgLayer: u8 = 250;
 const SelectorLayer: u8 = 251;
+const HeartBgLayer: u8 = 249;
+const HeartFlashFillLayer: u8 = 250;
+const HeartFillLayer: u8 = 251;
+const BubbleLayer: u8 = 251;
+const StatusTextLayer: u8 = 252;
+const StatusRowX: i16 = -91;
+const StatusRowY: i16 = -25;
+const AirRowY: i16 = -35;
+const StatusIconCount: i16 = 10;
+const StatusIconStride: i16 = 8;
+const StatusIconSize: i16 = 9;
+const HeartBgTexX: i16 = 16;
+const HeartBgFlashTexX: i16 = 25;
+const HeartFullTexX: i16 = 52;
+const HeartHalfTexX: i16 = 61;
+const HeartFullFlashTexX: i16 = 70;
+const HeartHalfFlashTexX: i16 = 79;
+const LowHealthThreshold: u8 = 4;
+const InvulnDurationTicks: u8 = 20;
+const InvulnBlinkCutoffTicks: u8 = 10;
+const BubbleFullTexX: i16 = 16;
+const BubblePoppedTexX: i16 = 25;
+const BubbleTexY: i16 = 18;
+const BubblePopTicks: u8 = 2;
 
 const HotbarScrollDeadband: f32 = 0.5;
+const HotbarTouchPadY: f32 = 4.0;
+
+pub fn hotbar_slot_at_canvas_point(
+    canvas_x: f32,
+    canvas_y: f32,
+    surface_w: u32,
+    surface_h: u32,
+    hud_y_shift: i16,
+) ?u8 {
+    if (surface_w == 0 or surface_h == 0) return null;
+    if (!std.math.isFinite(canvas_x) or !std.math.isFinite(canvas_y)) return null;
+
+    const scale = Scaling.compute(surface_w, surface_h);
+    assert(scale >= 1);
+    const scale_f: f32 = @floatFromInt(scale);
+    const lx = canvas_x / scale_f;
+    const ly = canvas_y / scale_f;
+
+    const log_w: i32 = @intCast(layout.logical_width(surface_w, scale));
+    const log_h: i32 = @intCast(layout.logical_height(surface_h, scale));
+    const ref_x: f32 = @floatFromInt(@divTrunc(log_w, 2));
+    const ref_y: f32 = @floatFromInt(log_h);
+
+    const x0 = ref_x - @as(f32, @floatFromInt(@divTrunc(HotbarW, 2)));
+    const x1 = x0 + @as(f32, @floatFromInt(HotbarW));
+    const y1 = ref_y - 1.0 - @as(f32, @floatFromInt(hud_y_shift));
+    const y0 = y1 - @as(f32, @floatFromInt(HotbarH));
+    if (lx < x0 or lx >= x1 or ly < y0 - HotbarTouchPadY or ly > Math.min(ref_y, y1 + HotbarTouchPadY)) {
+        return null;
+    }
+
+    const rel = lx - (x0 + 1.0);
+    const slot_f = Math.floor(rel / @as(f32, @floatFromInt(HotbarSlotStride)));
+    const slot_i: i32 = @intFromFloat(Math.clamp(slot_f, 0.0, @as(f32, @floatFromInt(HotbarSlots - 1))));
+    assert(slot_i >= 0 and slot_i < HotbarSlots);
+    return @intCast(slot_i);
+}
 
 const LookPixelToRad: f32 = 0.002;
 
@@ -114,6 +180,20 @@ const PendingBlock = struct {
     y: u16,
     z: u16,
     block: Block,
+};
+
+// Client-side pass-through prediction while an airborne break round-trips.
+const PendingBreak = struct {
+    x: u16,
+    y: u16,
+    z: u16,
+    timer: f32,
+};
+
+const ActionEdges = struct {
+    break_pressed: bool = false,
+    place_pressed: bool = false,
+    pick_pressed: bool = false,
 };
 
 const Tick: f32 = 0.05;
@@ -167,6 +247,13 @@ const BobStrengthSubsteps: u32 = 3;
 
 const FallTiltGain: f32 = 0.05;
 const FallTiltGravityOffset: f32 = 0.08;
+const HurtDuration: f32 = 0.5;
+const HurtTiltDeg: f32 = 14.0;
+const DeathMaxTiltDeg: f32 = 80.0;
+const DeathEyeHeight: f32 = 0.15;
+const DeathEyeDrop: f32 = collision.EyeHeight - DeathEyeHeight;
+const DeathMaxZoom: f32 = 0.20;
+const DeathEaseTau: f32 = 0.35;
 
 camera: Camera,
 pos_x: f32,
@@ -196,8 +283,9 @@ stick_look_speed: f32,
 
 selected: ?RaycastHit,
 
-hotbar: [HotbarSlots]Block,
+hotbar: [HotbarSlots]HotbarSlot,
 selected_slot: u8,
+sent_selected_slot: u8,
 
 inventory_toggle_pending: bool,
 
@@ -233,6 +321,7 @@ prev_inputs: PrevInputs,
 gameplay_was_active: bool,
 
 pending_block: ?PendingBlock,
+pending_break: ?PendingBreak,
 
 writer: *std.Io.Writer,
 
@@ -247,8 +336,33 @@ walk_swing_prev: f32,
 bob_amount: f32,
 bob_amount_prev: f32,
 
-pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void {
+survival: ?World.SurvivalState,
+hurt_timer: f32,
+hurt_tilt_sign: f32,
+death_time: f32,
+hud_tick_accum: f32,
+hud_tick: u32,
+invuln_ticks: u8,
+last_health: u8,
+bubble_pop_ticks: u8,
+bubble_pop_slot: u8,
+
+pub fn init(
+    self: *Player,
+    x: f32,
+    y: f32,
+    z: f32,
+    writer: *std.Io.Writer,
+    game_mode: World.GameMode,
+) !void {
     const feet_y = y - collision.EyeHeight;
+    const state: ?World.SurvivalState = if (game_mode == .survival_test) .{} else null;
+    var initial_hotbar: [HotbarSlots]HotbarSlot = DefaultHotbar;
+    if (state) |s| {
+        for (s.inventory.slots, 0..) |slot, i| {
+            initial_hotbar[i] = .{ .block = @fromBackingInt(slot.block), .count = slot.count };
+        }
+    }
     self.* = .{
         .camera = Camera.init(x, y, z),
         .pos_x = x,
@@ -275,8 +389,9 @@ pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void
         .mouse_captured = true,
         .stick_look_speed = 3.0,
         .selected = null,
-        .hotbar = DefaultHotbar,
+        .hotbar = initial_hotbar,
         .selected_slot = 0,
+        .sent_selected_slot = 0,
         .inventory_toggle_pending = false,
         .shoulder_l_held = false,
         .shoulder_r_held = false,
@@ -301,6 +416,7 @@ pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void
         .prev_inputs = .{},
         .gameplay_was_active = false,
         .pending_block = null,
+        .pending_break = null,
         .writer = writer,
         .particle_sink = null,
         .held_renderer = null,
@@ -310,7 +426,103 @@ pub fn init(self: *Player, x: f32, y: f32, z: f32, writer: *std.Io.Writer) !void
         .walk_swing_prev = 0,
         .bob_amount = 0,
         .bob_amount_prev = 0,
+        .survival = state,
+        .hurt_timer = 0,
+        .hurt_tilt_sign = 1.0,
+        .death_time = 0,
+        .hud_tick_accum = 0,
+        .hud_tick = 0,
+        .invuln_ticks = 0,
+        .last_health = if (state) |s| s.data.health else 0,
+        .bubble_pop_ticks = 0,
+        .bubble_pop_slot = 0,
     };
+}
+
+pub fn is_dead(self: *const Player) bool {
+    if (self.survival) |s| return s.data.health == 0;
+    return false;
+}
+
+pub fn hurt_flash_alpha(self: *const Player) u8 {
+    if (self.hurt_timer <= 0.0) return 0;
+    const frac_left = Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
+    return @intFromFloat(frac_left * 96.0);
+}
+
+pub fn apply_damage(self: *Player, event: core.zb_st.PlayerDamage) void {
+    const survival = &(self.survival orelse return);
+    if (survival.data.health == 0) return;
+    const prev_hp = survival.data.health;
+    const new_hp = Math.min(event.health, World.SurvivalState.max_health);
+    survival.data.health = new_hp;
+    self.last_health = if (prev_hp > new_hp)
+        prev_hp
+    else
+        Math.min(new_hp +| event.amount, World.SurvivalState.max_health);
+    self.invuln_ticks = InvulnDurationTicks;
+    self.hurt_timer = HurtDuration;
+    // Directional hurt tilt along incoming knockback (minecraft.wiki/w/Damage).
+    if (event.kb_x != 0 or event.kb_z != 0) {
+        const kb_x = @as(f32, @floatFromInt(event.kb_x)) / 1024.0;
+        const kb_z = @as(f32, @floatFromInt(event.kb_z)) / 1024.0;
+        const side = kb_x * Math.cos(self.camera.yaw) - kb_z * Math.sin(self.camera.yaw);
+        self.hurt_tilt_sign = if (side >= 0.0) 1.0 else -1.0;
+    } else {
+        self.hurt_tilt_sign = -self.hurt_tilt_sign;
+    }
+    if (event.kb_x != 0 or event.kb_y != 0 or event.kb_z != 0) {
+        self.vel_x += @as(f32, @floatFromInt(event.kb_x)) / 1024.0;
+        const kb_y = @as(f32, @floatFromInt(event.kb_y)) / 1024.0;
+        if (kb_y > 0.0) {
+            self.vel_y = Math.max(self.vel_y, kb_y);
+        } else {
+            self.vel_y += kb_y;
+        }
+        self.vel_z += @as(f32, @floatFromInt(event.kb_z)) / 1024.0;
+        if (kb_y > 0.0) self.on_ground = false;
+    }
+    SoundManager.play_hurt();
+}
+
+pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
+    const survival = &(self.survival orelse return);
+    const was_dead = survival.data.health == 0;
+    const prev_air = survival.data.air;
+    survival.data = stats;
+    survival.sanitize();
+    if (was_dead and survival.data.health > 0) {
+        self.hurt_timer = 0;
+        self.death_time = 0;
+        self.invuln_ticks = 0;
+        self.last_health = survival.data.health;
+        self.bubble_pop_ticks = 0;
+        self.selected_slot = 0;
+        self.sent_selected_slot = 0;
+    } else {
+        if (survival.data.health > self.last_health or self.invuln_ticks == 0) {
+            self.last_health = survival.data.health;
+        }
+        if (self.hud_tick > 0 and survival.data.air < prev_air) {
+            self.bubble_pop_slot = survival.data.air;
+            self.bubble_pop_ticks = BubblePopTicks;
+        } else if (survival.data.air > prev_air) {
+            self.bubble_pop_ticks = 0;
+        }
+    }
+}
+
+pub fn apply_survival_inventory(self: *Player, inventory: core.zb_st.Inventory) void {
+    const survival = &(self.survival orelse return);
+    survival.inventory = inventory;
+    survival.sanitize();
+    for (survival.inventory.slots, 0..) |slot, i| {
+        self.hotbar[i] = .{ .block = @fromBackingInt(slot.block), .count = slot.count };
+    }
+}
+
+pub fn is_underwater(self: *const Player) bool {
+    return collision.liquid_at_point(self.pos_x, self.pos_y + collision.EyeHeight, self.pos_z) == .water;
 }
 
 /// Called by the game thread, never the network reader.
@@ -334,7 +546,44 @@ pub fn apply_server_position(self: *Player, pose: core.Server.Client.PlayerPose)
     self.camera.pitch = @as(f32, @floatFromInt(@as(i8, @bitCast(pose.pitch)))) * turn;
     self.hit_horizontal = false;
     self.can_liquid_jump = false;
+    self.pending_break = null;
     self.on_ground = collision.on_ground(self.pos_x, self.pos_y, self.pos_z);
+}
+
+pub fn send_position(self: *Player, skip_if_buffered: bool) void {
+    if (skip_if_buffered and self.writer.end > 0) {
+        self.writer.flush() catch {};
+        return;
+    }
+    const eye_y = self.pos_y + collision.EyeHeight;
+    const x_fp: u16 = fp_coord(self.pos_x);
+    const y_fp: u16 = fp_coord(eye_y);
+    const z_fp: u16 = fp_coord(self.pos_z);
+
+    // Camera yaw is CCW; Classic yaw is CW with the same zero point.
+    const yaw_u8 = angle_to_classic_u8(-self.camera.yaw);
+    const pitch_u8 = angle_to_classic_u8(self.camera.pitch);
+
+    proto.send_position_to_server(self.writer, -1, x_fp, y_fp, z_fp, yaw_u8, pitch_u8) catch return;
+    self.writer.flush() catch {};
+}
+
+fn fp_coord(v: f32) u16 {
+    const scaled = v * 32.0;
+    if (scaled < 0.0) return 0;
+    if (scaled > 65535.0) return 65535;
+    return @intFromFloat(scaled);
+}
+
+fn angle_to_classic_u8(angle: f32) u8 {
+    const tau: f32 = std.math.tau;
+    var normalized = angle;
+    while (normalized < 0.0) normalized += tau;
+    while (normalized >= tau) normalized -= tau;
+    const scaled = normalized * (256.0 / tau);
+    if (scaled <= 0.0) return 0;
+    if (scaled >= 255.0) return 255;
+    return @intFromFloat(scaled);
 }
 
 pub fn consume_fly_tap_event(self: *Player) ?FlyTapEvent {
@@ -372,9 +621,101 @@ pub fn set_fly(self: *Player, enabled: bool) void {
 pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     assert(dt >= 0);
 
+    if (self.hurt_timer > 0.0) {
+        self.hurt_timer = Math.max(0.0, self.hurt_timer - dt);
+    }
+    self.hud_tick_accum += Math.min(dt, MaxFrameDt);
+    while (self.hud_tick_accum >= Tick) {
+        self.hud_tick_accum -= Tick;
+        self.hud_tick +%= 1;
+        if (self.invuln_ticks > 0) self.invuln_ticks -= 1;
+        if (self.bubble_pop_ticks > 0) self.bubble_pop_ticks -= 1;
+    }
+
+    if (self.pending_break) |*pb| {
+        const block = World.provider.get_block(pb.x, pb.y, pb.z);
+        if (block.is_air()) {
+            self.pending_break = null;
+        } else {
+            pb.timer -= dt;
+            if (pb.timer <= 0.0) {
+                const bh = block.collision_height();
+                if (bh > 0.0) {
+                    const bx0: f32 = @floatFromInt(pb.x);
+                    const by0: f32 = @floatFromInt(pb.y);
+                    const bz0: f32 = @floatFromInt(pb.z);
+                    const block_top = by0 + bh;
+                    const overlaps =
+                        self.pos_x + collision.HalfW > bx0 and
+                        self.pos_x - collision.HalfW < bx0 + 1.0 and
+                        self.pos_y + collision.Height > by0 and
+                        self.pos_y < block_top and
+                        self.pos_z + collision.HalfW > bz0 and
+                        self.pos_z - collision.HalfW < bz0 + 1.0;
+                    if (overlaps) {
+                        self.pos_y = block_top + core.physics.Epsilon;
+                        self.prev_y = self.pos_y;
+                        if (self.vel_y < 0.0) self.vel_y = 0.0;
+                        self.on_ground = true;
+                    }
+                }
+                self.pending_break = null;
+            }
+        }
+    }
+
+    if (self.is_dead()) {
+        self.death_time += dt;
+        self.mouse_captured = false;
+        self.look_delta = .{ 0, 0 };
+        self.move_dir = .{ 0, 0 };
+        self.jumping = false;
+        self.sneaking = false;
+        self.break_held = false;
+        self.place_held = false;
+        self.selected = null;
+        self.pending_break = null;
+        // Let gravity and residual knockback settle instead of freezing mid-air.
+        self.run_ticks(dt);
+        self.sync_camera();
+        return;
+    }
+
     self.mouse_captured = sys.effective_cursor_mode() == .captured;
 
-    self.poll_inputs(sys, dt);
+    const actions = self.poll_inputs(sys, dt);
+
+    self.apply_look(dt);
+
+    if (self.noclip) {
+        self.update_noclip(dt);
+    } else if (self.fly) {
+        self.update_fly(dt);
+    } else {
+        self.run_ticks(dt);
+    }
+
+    self.sync_camera();
+
+    self.selected = self.raycast_block(Reach);
+
+    if (self.survival != null and self.selected_slot != self.sent_selected_slot) {
+        self.sent_selected_slot = self.selected_slot;
+        proto.send_select_slot_to_server(self.writer, self.selected_slot) catch {};
+        self.writer.flush() catch {};
+    }
+
+    if (actions.break_pressed) {
+        self.break_repeat_timer = 0;
+        self.do_break();
+    }
+    if (actions.place_pressed) {
+        self.place_repeat_timer = 0;
+        self.do_place();
+    }
+    if (actions.pick_pressed) {
+        self.do_pick_block();
+    }
 
     // Delay shoulder actions one frame so an L+R chord can cancel them.
     if (self.pending_shoulder_break) {
@@ -415,19 +756,6 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     } else {
         self.place_repeat_timer = 0;
     }
-
-    self.apply_look(dt);
-
-    if (self.noclip) {
-        self.update_noclip(dt);
-    } else if (self.fly) {
-        self.update_fly(dt);
-    } else {
-        self.run_ticks(dt);
-    }
-
-    self.sync_camera();
-    self.selected = self.raycast_block(Reach);
 }
 
 fn apply_look(self: *Player, dt: f32) void {
@@ -500,6 +828,7 @@ fn update_fly(self: *Player, dt: f32) void {
         dy,
         dz,
         false,
+        null,
     );
 
     self.pos_x = result.x;
@@ -708,6 +1037,10 @@ fn block_under_feet(self: *const Player) Block {
 
 fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
     const was_on_ground = self.on_ground;
+    const ignored: ?[3]u16 = if (self.pending_break) |pb|
+        if (!World.provider.get_block(pb.x, pb.y, pb.z).is_air()) .{ pb.x, pb.y, pb.z } else null
+    else
+        null;
 
     var result = collision.move_and_collide(
         self.pos_x,
@@ -717,6 +1050,7 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
         self.vel_y,
         self.vel_z,
         was_on_ground,
+        ignored,
     );
 
     self.hit_horizontal = result.hit_x or result.hit_z;
@@ -729,6 +1063,7 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
                 self.pos_z = stepped.z;
                 self.on_ground = true;
                 self.vel_y = 0;
+                if (!was_on_ground and !self.is_dead()) self.send_position(false);
                 return;
             }
         }
@@ -763,6 +1098,8 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
     if (result.hit_y_above and self.vel_y > 0) self.vel_y = 0;
 
     self.on_ground = result.on_ground;
+    // Report landings immediately so a subsequent break cannot delete the block first.
+    if (!was_on_ground and self.on_ground and !self.is_dead()) self.send_position(false);
 }
 
 fn sync_camera(self: *Player) void {
@@ -787,6 +1124,23 @@ fn sync_camera(self: *Player) void {
     self.camera.y += bob.ver;
     self.camera.z += bob.hor * sin_yaw;
     self.camera.tilt = bob.tilt;
+    const base_fov = Options.current.fov * std.math.pi / 180.0;
+    if (self.is_dead()) {
+        const death_factor = self.death_time / (self.death_time + DeathEaseTau);
+        self.camera.y -= DeathEyeDrop * death_factor;
+        const death_rad = (DeathMaxTiltDeg * std.math.pi / 180.0) * death_factor;
+        self.camera.tilt = Math.Mat4.rotation_z(death_rad * self.hurt_tilt_sign).mul(self.camera.tilt);
+        self.camera.fov = base_fov * (1.0 - DeathMaxZoom * death_factor);
+    } else {
+        self.camera.fov = base_fov;
+        if (self.hurt_timer > 0.0) {
+            var f = Math.clamp(self.hurt_timer / HurtDuration, 0.0, 1.0);
+            f = f * f;
+            f = f * f;
+            const hurt_rad = Math.sin(f * std.math.pi) * (HurtTiltDeg * std.math.pi / 180.0) * self.hurt_tilt_sign;
+            self.camera.tilt = Math.Mat4.rotation_z(hurt_rad).mul(self.camera.tilt);
+        }
+    }
     self.camera.bob_hor = bob.hor;
     self.camera.bob_ver = bob.ver;
 }
@@ -1049,6 +1403,7 @@ pub fn draw_ui_into(
     self: *Player,
     list: *UiDrawList,
     gui: *const Rendering.Texture,
+    icons: ?*const Rendering.Texture,
     hide_crosshair: bool,
     hud_y_shift: i16,
 ) void {
@@ -1094,6 +1449,121 @@ pub fn draw_ui_into(
         .origin = .bottom_center,
     });
 
+    if (self.survival) |survival| {
+        if (icons) |icon_tex| {
+            const hp = survival.data.health;
+            // 20-tick invuln blink cadence: (invuln_ticks / 3) % 2 == 1 while >= 10
+            // (3 ticks off, 3 on, 3 off, 2 on).
+            const blink = self.invuln_ticks >= InvulnBlinkCutoffTicks and ((self.invuln_ticks / 3) & 1) == 1;
+            const bg_tex_x: i16 = if (blink) HeartBgFlashTexX else HeartBgTexX;
+            // Discrete per-heart 1px vertical jitter at 20 TPS when <= 4 HP (including 0 HP).
+            const low_hp = hp <= LowHealthThreshold;
+
+            var i: i16 = 0;
+            while (i < StatusIconCount) : (i += 1) {
+                const slot_x: i16 = StatusRowX + i * StatusIconStride;
+                const jitter_y: i16 = if (low_hp) blk: {
+                    const hash = (self.hud_tick *% 2654435761) ^ (@as(u32, @intCast(i)) *% 2246822519);
+                    break :blk if ((hash >> 31) != 0) -1 else 0;
+                } else 0;
+                const heart_y: i16 = StatusRowY - hud_y_shift + jitter_y;
+                list.add_sprite(&.{
+                    .texture = icon_tex,
+                    .pos_offset = .{ .x = slot_x, .y = heart_y },
+                    .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                    .tex_offset = .{ .x = bg_tex_x, .y = 0 },
+                    .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                    .color = Colors.white_fg,
+                    .layer = HeartBgLayer,
+                    .reference = .bottom_center,
+                    .origin = .bottom_left,
+                });
+                const full_at: u8 = @intCast((i + 1) * 2);
+                const half_at: u8 = @intCast(i * 2 + 1);
+                if (blink and self.last_health > hp and hp < full_at) {
+                    const flash_x: ?i16 = if (self.last_health >= full_at) HeartFullFlashTexX else if (self.last_health == half_at) HeartHalfFlashTexX else null;
+                    if (flash_x) |tex_x| {
+                        list.add_sprite(&.{
+                            .texture = icon_tex,
+                            .pos_offset = .{ .x = slot_x, .y = heart_y },
+                            .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                            .tex_offset = .{ .x = tex_x, .y = 0 },
+                            .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                            .color = Colors.white_fg,
+                            .layer = HeartFlashFillLayer,
+                            .reference = .bottom_center,
+                            .origin = .bottom_left,
+                        });
+                    }
+                }
+                const fill_x: ?i16 = if (hp >= full_at) HeartFullTexX else if (hp == half_at) HeartHalfTexX else null;
+                if (fill_x) |tex_x| {
+                    list.add_sprite(&.{
+                        .texture = icon_tex,
+                        .pos_offset = .{ .x = slot_x, .y = heart_y },
+                        .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .tex_offset = .{ .x = tex_x, .y = 0 },
+                        .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .color = Colors.white_fg,
+                        .layer = HeartFillLayer,
+                        .reference = .bottom_center,
+                        .origin = .bottom_left,
+                    });
+                }
+            }
+            const air = survival.data.air;
+            if (self.is_underwater() or air < World.SurvivalState.max_air) {
+                var bubble_i: i16 = 0;
+                while (bubble_i < StatusIconCount) : (bubble_i += 1) {
+                    const idx: u8 = @intCast(bubble_i);
+                    const bubble_x: i16 = if (idx < air)
+                        BubbleFullTexX
+                    else if (self.bubble_pop_ticks > 0 and idx == self.bubble_pop_slot)
+                        BubblePoppedTexX
+                    else
+                        continue;
+                    list.add_sprite(&.{
+                        .texture = icon_tex,
+                        .pos_offset = .{ .x = StatusRowX + bubble_i * StatusIconStride, .y = AirRowY - hud_y_shift },
+                        .pos_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .tex_offset = .{ .x = bubble_x, .y = BubbleTexY },
+                        .tex_extent = .{ .x = StatusIconSize, .y = StatusIconSize },
+                        .color = Colors.white_fg,
+                        .layer = BubbleLayer,
+                        .reference = .bottom_center,
+                        .origin = .bottom_left,
+                    });
+                }
+            }
+        }
+        var arrows_buf: [32]u8 = undefined;
+        const arrows_label = std.fmt.bufPrint(&arrows_buf, "Arrows: {d}", .{survival.inventory.arrows}) catch unreachable;
+        list.add_text(&.{
+            .str = arrows_label,
+            .pos_x = -StatusRowX,
+            .pos_y = StatusRowY - hud_y_shift,
+            .color = Colors.white_fg,
+            .shadow_color = Colors.menu_gray,
+            .spacing = 0,
+            .layer = StatusTextLayer,
+            .reference = .bottom_center,
+            .origin = .bottom_right,
+        });
+        var score_buf: [32]u8 = undefined;
+        const score_label = std.fmt.bufPrint(&score_buf, "Score: &e{d}", .{survival.data.score}) catch unreachable;
+        list.add_text(&.{
+            .str = score_label,
+            .pos_x = -2,
+            .pos_y = 2,
+            .color = Colors.white_fg,
+            .shadow_color = Colors.menu_gray,
+            .spacing = 0,
+            .layer = StatusTextLayer,
+            .reference = .top_right,
+            .origin = .top_right,
+        });
+    }
+
     self.draw_hotbar_blocks(list, hud_y_shift);
 }
 
@@ -1112,17 +1582,35 @@ fn draw_hotbar_blocks(self: *const Player, list: *UiDrawList, hud_y_shift: i16) 
 
     var i: u8 = 0;
     while (i < HotbarSlots) : (i += 1) {
+        const slot = self.hotbar[i];
+        if (slot.block.is_air() or slot.count == 0) continue;
         const slot_offset_x: f32 = @floatFromInt(@as(i32, HotbarSlotStride) * @as(i32, i) - 80);
         list.add_iso_block(&.{
-            .block = self.hotbar[i],
+            .block = slot.block,
             .cx = center_x + slot_offset_x,
             .cy = slot_cy,
             .half_extent_px = HotbarBlockHalfExtent,
         });
+        if (slot.count > 1) {
+            var count_buf: [4]u8 = undefined;
+            const count_label = std.fmt.bufPrint(&count_buf, "{d}", .{slot.count}) catch unreachable;
+            list.add_text(&.{
+                .str = count_label,
+                .pos_x = HotbarSlotStride * @as(i16, @intCast(i)) - 72,
+                .pos_y = -3 - hud_y_shift,
+                .color = Colors.white_fg,
+                .shadow_color = Colors.menu_gray,
+                .spacing = 0,
+                .layer = StatusTextLayer,
+                .reference = .bottom_center,
+                .origin = .bottom_right,
+            });
+        }
     }
 }
 
-fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
+fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) ActionEdges {
+    var edges: ActionEdges = .{};
     const actions = bindings.actions();
     const active_now = is_gameplay_active(sys);
     const fresh_activation = active_now and !self.gameplay_was_active;
@@ -1178,7 +1666,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
         self.reset_jump_taps();
         self.break_suppressed = true;
         self.place_suppressed = true;
-        return;
+        return edges;
     }
 
     if (rising_edge(self.prev_inputs.jump, jump)) self.record_jump_tap();
@@ -1217,26 +1705,18 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
             self.break_repeat_timer = 0;
             self.place_repeat_timer = 0;
         } else {
-            if (break_pressed) {
-                self.break_repeat_timer = 0;
-                self.do_break();
-            }
-            if (place_pressed) {
-                self.place_repeat_timer = 0;
-                self.do_place();
-            }
+            if (break_pressed) edges.break_pressed = true;
+            if (place_pressed) edges.place_pressed = true;
         }
     } else {
         self.break_held = br == .pressed;
         if (rising_edge(self.prev_inputs.break_, br)) {
-            self.break_repeat_timer = 0;
-            self.do_break();
+            edges.break_pressed = true;
         }
 
         self.place_held = pl == .pressed;
         if (rising_edge(self.prev_inputs.place, pl)) {
-            self.place_repeat_timer = 0;
-            self.do_place();
+            edges.place_pressed = true;
         }
     }
     self.prev_inputs.break_ = br;
@@ -1244,7 +1724,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
 
     const pb = sys.button(actions.pick_block).current;
     if (rising_edge(self.prev_inputs.pick_block, pb)) {
-        self.do_pick_block();
+        edges.pick_pressed = true;
     }
     self.prev_inputs.pick_block = pb;
 
@@ -1326,6 +1806,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
     } else if (scroll < -HotbarScrollDeadband) {
         self.selected_slot = if (self.selected_slot + 1 >= HotbarSlots) 0 else self.selected_slot + 1;
     }
+    return edges;
 }
 
 fn age_jump_taps(self: *Player, dt: f32) void {
@@ -1394,37 +1875,57 @@ fn do_break(self: *Player) void {
             ps.spawn_break(block_id, hit.x, hit.y, hit.z);
         }
         SoundManager.play_dig(block_id, hit.x, hit.y, hit.z);
+        if (!self.on_ground) {
+            self.pending_break = .{
+                .x = hit.x,
+                .y = hit.y,
+                .z = hit.z,
+                .timer = 0.25,
+            };
+        }
     }
     send_block_change(self.writer, hit.x, hit.y, hit.z, 0, .air);
 }
 
 fn do_pick_block(self: *Player) void {
-    if (!self.mouse_captured) return;
+    if (!self.mouse_captured or World.game_mode() == .survival_test) return;
     const hit = self.selected orelse return;
     const block = World.provider.get_block(hit.x, hit.y, hit.z);
     if (!block.in_inventory()) return;
 
     assert(self.selected_slot < HotbarSlots);
-    if (self.hotbar[self.selected_slot] == block) return;
+    if (self.hotbar[self.selected_slot].block == block) return;
 
     var i: u8 = 0;
     while (i < HotbarSlots) : (i += 1) {
-        if (self.hotbar[i] == block) {
+        if (self.hotbar[i].block == block) {
             self.selected_slot = i;
             return;
         }
     }
 
-    self.hotbar[self.selected_slot] = block;
+    self.hotbar[self.selected_slot] = .{ .block = block, .count = 1 };
 }
 
 fn do_place(self: *Player) void {
     if (!self.mouse_captured) return;
+    assert(self.selected_slot < HotbarSlots);
+    const slot = &self.hotbar[self.selected_slot];
+    const block = slot.block;
+    if (block.is_air() or slot.count == 0) return;
+
+    if (self.survival) |survival| {
+        if (block == .mushroom_1 or block == .mushroom_2) {
+            if (block == .mushroom_1 and survival.data.health >= World.SurvivalState.max_health) return;
+            proto.send_consume_item_to_server(self.writer, self.selected_slot, block) catch return;
+            self.writer.flush() catch {};
+            if (self.held_renderer) |hr| hr.trigger_place();
+            return;
+        }
+    }
+
     const hit = self.selected orelse return;
     if (!hit.has_place) return;
-    assert(self.selected_slot < HotbarSlots);
-    const block = self.hotbar[self.selected_slot];
-    if (block.is_air()) return;
     const target = World.provider.get_block(hit.place_x, hit.place_y, hit.place_z);
     const target_replaceable = target.is_place_replaceable();
     const promotes_to_double_slab = block == .slab and

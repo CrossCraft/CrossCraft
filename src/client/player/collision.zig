@@ -94,6 +94,7 @@ pub fn move_and_collide(
     dy: f32,
     dz: f32,
     was_on_ground: bool,
+    ignored_block: ?[3]u16,
 ) MoveResult {
     return physics.move_and_wall_slide(
         &World.provider,
@@ -103,6 +104,7 @@ pub fn move_and_collide(
         Height,
         StepHeight,
         was_on_ground,
+        ignored_block,
     );
 }
 

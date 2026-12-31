@@ -1,0 +1,103 @@
+{
+  "limits": {
+    "command_timeout_ms": 300000
+  },
+  "tools": [
+    {
+      "name": "build",
+      "command": "env CI=1 zig build",
+      "effect": "derived",
+      "description": "Build the default desktop client (with pack.zip) and run check-only tiger_lint."
+    },
+    {
+      "name": "build_game",
+      "command": "env CI=1 zig build game -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Build the desktop game client without packing assets (runs check-only tiger_lint)."
+    },
+    {
+      "name": "build_server",
+      "command": "env CI=1 zig build server -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Build the standalone desktop server (runs check-only tiger_lint)."
+    },
+    {
+      "name": "build_savetool",
+      "command": "zig build savetool -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Build the legacy .ccc to .cw save conversion tool."
+    },
+    {
+      "name": "build_psp",
+      "command": "env CI=1 zig build game -Dtarget=mipsel-psp -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Cross-compile the game client for PSP."
+    },
+    {
+      "name": "build_3ds",
+      "command": "env CI=1 zig build game -Dtarget=arm-3ds -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Cross-compile the game client for Nintendo 3DS."
+    },
+    {
+      "name": "build_switch",
+      "command": "env CI=1 zig build game -Dtarget=aarch64-switch -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Cross-compile the game client for Nintendo Switch."
+    },
+    {
+      "name": "build_web",
+      "command": "env CI=1 zig build web -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Build the browser WASM bundle in zig-out/web."
+    },
+    {
+      "name": "lint",
+      "command": "env CI=1 zig build lint",
+      "effect": "derived",
+      "description": "Run tiger_lint in check-only mode without modifying source files."
+    },
+    {
+      "name": "lint_fix",
+      "command": "zig build lint",
+      "effect": "irreversible",
+      "description": "Run tiger_lint with in-place autofixes and formatting."
+    },
+    {
+      "name": "test",
+      "command": "env CI=1 zig build test -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Run check-only tiger_lint and all Zig unit tests (hosts, meshing, core, worldgen)."
+    },
+    {
+      "name": "test_core",
+      "command": "zig build test-core -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Run src/core unit tests."
+    },
+    {
+      "name": "test_hosts",
+      "command": "zig build test-hosts -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Run client and server host unit tests."
+    },
+    {
+      "name": "worldgen_test",
+      "command": "zig build worldgen-test -Doptimize=safe -Dskip-pack=true",
+      "effect": "derived",
+      "description": "Verify worldgen against the 100 oracle-captured golden hashes."
+    },
+    {
+      "name": "fmt_check",
+      "command": "zig fmt --check build.zig build.zig.zon src tools",
+      "effect": "derived",
+      "description": "Check Zig formatting for project sources (skipping zig-pkg) without modifying files."
+    },
+    {
+      "name": "fmt",
+      "command": "zig fmt build.zig build.zig.zon src tools",
+      "effect": "irreversible",
+      "description": "Format project Zig source files in place (skipping zig-pkg)."
+    }
+  ]
+}

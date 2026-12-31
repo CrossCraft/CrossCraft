@@ -73,11 +73,20 @@ pub fn build(b: *std.Build) void {
     const zbc = b.dependency("ZeeBuffer", .{});
 
     var zbc_compile = b.addRunArtifact(zbc.artifact("zbc"));
-    zbc_compile.addFileArg(b.path("protocol.zb"));
+    zbc_compile.addFileArg(b.path("classic.zb"));
     const protocol_path = zbc_compile.addOutputFileArg("protocol.zig");
 
     const protocol = b.addModule("protocol", .{
         .root_source_file = protocol_path,
+        .optimize = optimize,
+    });
+
+    var zbc_st_compile = b.addRunArtifact(zbc.artifact("zbc"));
+    zbc_st_compile.addFileArg(b.path("survival_test.zb"));
+    const st_protocol_path = zbc_st_compile.addOutputFileArg("survival_test.zig");
+
+    const survival_protocol = b.addModule("survival_protocol", .{
+        .root_source_file = st_protocol_path,
         .optimize = optimize,
     });
 
@@ -95,6 +104,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "protocol", .module = protocol },
+            .{ .name = "survival_protocol", .module = survival_protocol },
             .{ .name = "worldgen", .module = worldgen },
             .{ .name = "capabilities", .module = capabilities },
             .{ .name = "math", .module = math },
@@ -109,9 +119,8 @@ pub fn build(b: *std.Build) void {
     const console_client_dir = policy.client_dir;
 
     // Lazy so -Dskip-pack builds never download the assets.
-    const pack_zip_path: ?std.Build.LazyPath = if (skip_pack) null else blk: {
-        const resources = b.lazyDependency("resources", .{}) orelse break :blk null;
-
+    const resources = if (skip_pack) null else b.lazyDependency("resources", .{});
+    const pack_zip_path: ?std.Build.LazyPath = if (resources) |res| blk: {
         const pack_tool = b.addExecutable(.{
             .name = "crosscraft-pack-zip",
             .root_module = b.createModule(.{
@@ -127,14 +136,14 @@ pub fn build(b: *std.Build) void {
         // Snapshot the inputs so edits, additions and removals invalidate the
         // pack. A directory argument alone only caches the directory's path.
         const snapshot = b.addWriteFiles();
-        const directory = snapshot.addCopyDirectory(resources.path("default"), "assets", .{});
+        const directory = snapshot.addCopyDirectory(res.path("default"), "assets", .{});
         const pack_cmd = b.addRunArtifact(pack_tool);
         pack_cmd.addDirectoryArg(directory);
         const output = pack_cmd.addOutputFileArg("pack.zip");
         // Stored WAVs let the game's audio voices stream without DEFLATE windows.
         pack_cmd.addArg("--store-extension=.wav");
         break :blk output;
-    };
+    } else null;
     const archival_save_path = b.path("saves/origins.cw");
 
     const should_embed = policy.embed_default_pack and pack_zip_path != null and !(overrides.use_cwd orelse false);
@@ -342,6 +351,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             });
             root.addImport("protocol", protocol);
+            root.addImport("survival_protocol", survival_protocol);
             root.addImport("capabilities", capabilities);
             root.addImport("math", math);
             root.addImport("worldgen", worldgen);
@@ -438,15 +448,33 @@ pub fn build(b: *std.Build) void {
     web_build_options.addOption(bool, "embed_pack", false);
     web_root.addImport("build_options", web_build_options.createModule());
 
-    const web_resource_files: []const Aether.packaging.Resource = if (pack_zip_path) |pack_zip|
-        &.{
-            .{ .path = pack_zip, .name = "pack.zip" },
-            .{ .path = archival_save_path, .name = "saves/origins.cw" },
+    const touch_icon_files = [_][]const u8{
+        "ring.svg",
+        "knob.svg",
+        "pause.png",
+        "inventory.png",
+        "break.png",
+        "place.png",
+        "jump.png",
+        "descend.png",
+    };
+    var web_resource_list: std.ArrayList(Aether.packaging.Resource) = .empty;
+    if (pack_zip_path) |pack_zip| {
+        web_resource_list.append(b.allocator, .{ .path = pack_zip, .name = "pack.zip" }) catch @panic("OOM");
+    }
+    web_resource_list.append(b.allocator, .{ .path = archival_save_path, .name = "saves/origins.cw" }) catch @panic("OOM");
+    if (resources) |res| {
+        for (touch_icon_files) |file| {
+            web_resource_list.append(b.allocator, .{
+                .path = res.path(b.fmt("web/touch/{s}", .{file})),
+                .name = b.fmt("touch/{s}", .{file}),
+            }) catch @panic("OOM");
         }
-    else
-        &.{.{ .path = archival_save_path, .name = "saves/origins.cw" }};
+    }
     const web_install = Aether.packaging.add_web_bundle(ae_dep.builder, b, web_exe, .{
-        .web_resource_files = web_resource_files,
+        .web_app_module = b.path("web/aether_app.js"),
+        .web_resources = b.path("web/static"),
+        .web_resource_files = web_resource_list.items,
         // Keep pack.zip in the manifest even with -Dskip-pack so dev bundles work
         // once a user drops pack.zip beside index.html without editing the manifest.
         .web_resource_manifest = "pack.zip\nsaves/origins.cw\n",

@@ -7,6 +7,9 @@ const capabilities = @import("capabilities");
 const MenuState = @import("state/MenuState.zig");
 const StateStorage = @import("state/StateStorage.zig");
 const ResourcePack = @import("ResourcePack.zig");
+const Player = @import("player/Player.zig");
+const Buttons = @import("ui/Buttons.zig");
+const PromptStrip = @import("ui/PromptStrip.zig");
 const game_config = @import("config.zig");
 
 const caps = capabilities.ClientType(ae);
@@ -23,6 +26,19 @@ pub const aether_options: ae.Options = .{
 };
 
 var engine: ae.Engine = undefined;
+
+fn crosscraft_hotbar_slot_at(canvas_x: f32, canvas_y: f32) callconv(.c) i32 {
+    const size = ae.Rendering.surface_size();
+    const hud_y_shift: i16 = if (PromptStrip.enabled()) Buttons.strip_height() else 0;
+    const slot = Player.hotbar_slot_at_canvas_point(canvas_x, canvas_y, size.width, size.height, hud_y_shift) orelse return -1;
+    return @intCast(slot);
+}
+
+comptime {
+    if (caps.ui.web_touch_exports) {
+        @export(&crosscraft_hotbar_slot_at, .{ .name = "crosscraft_hotbar_slot_at" });
+    }
+}
 
 pub fn main(init: std.process.Init) !void {
     game_config.init();
