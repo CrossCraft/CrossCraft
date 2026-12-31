@@ -1,7 +1,7 @@
 // Portions adapted from ClassiCube (https://github.com/ClassiCube/ClassiCube) by UnknownShadow200.
 // - Dig animation: primarily from wiki algorithm descriptions
 //   (https://github.com/ClassiCube/ClassiCube/wiki/Dig-animation-details)
-// - First-person arm pose, UV layout, and empty-hand swing: adapted from
+// - First-person arm box, UV layout, and empty-hand swing: adapted from
 //   src/HeldBlockRenderer.c and src/Model.c (Model_RenderArm, Model_DrawArmPart, BoxDesc_BuildBox).
 // - Physics & view-bob: cross-referenced in part from source code.
 // See THIRD_PARTY_NOTICES.md for the full BSD 3-Clause license text.
@@ -32,7 +32,6 @@ const HeldScale: f32 = 0.4;
 const Yaw: f32 = std.math.pi / 4.0;
 const BaseX: f32 = 0.56;
 const BaseY: f32 = -0.52;
-const ArmBaseY: f32 = -0.72;
 const BaseZ: f32 = -0.72;
 const HeldYLift: f32 = 0.1;
 
@@ -40,12 +39,13 @@ const HeldYLift: f32 = 0.1;
 const ArmHalfW: i16 = 256;
 const ArmHalfH: i16 = 768;
 
-// ClassiCube Model_RenderArm / Model_DrawArmPart (non-ClassicArms) pose.
-const ArmRotX: f32 = -20.0 * std.math.pi / 180.0;
-const ArmRotY: f32 = -70.0 * std.math.pi / 180.0;
-const ArmRotZ: f32 = 135.0 * std.math.pi / 180.0;
-const ArmOffsetX: f32 = 0.10;
-const ArmOffsetY: f32 = 6.0 / 16.0 - 0.26;
+// Empty-hand YZX rotation and view-space position fitted to reference screenshot.
+const ArmRotX: f32 = -35.6 * std.math.pi / 180.0;
+const ArmRotY: f32 = -75.6 * std.math.pi / 180.0;
+const ArmRotZ: f32 = 126.3 * std.math.pi / 180.0;
+const ArmBaseX: f32 = 0.627;
+const ArmBaseY: f32 = -0.664;
+const ArmBaseZ: f32 = -0.849;
 
 const PlacePeriod: f32 = 0.25;
 const DigPeriod: f32 = 0.35;
@@ -197,42 +197,51 @@ fn rebuild(self: *BlockHand, block: Block, shadowed: bool) void {
         const pz: i16 = -ArmHalfW;
         const pz1: i16 = ArmHalfW;
 
-        const ArmFace = struct { face: Face, pos: [4][3]i16, uv: [4][2]i16 };
+        const ArmFace = struct { normal: [3]f32, pos: [4][3]i16, uv: [4][2]i16 };
         const arm_faces = [_]ArmFace{
             .{
-                .face = .y_pos,
+                .normal = .{ 0, 1, 0 },
                 .pos = .{ .{ px, py1, pz }, .{ px1, py1, pz }, .{ px1, py1, pz1 }, .{ px, py1, pz1 } },
                 .uv = .{ .{ tu48, tv20 }, .{ tu44, tv20 }, .{ tu44, tv16 }, .{ tu48, tv16 } },
             },
             .{
-                .face = .y_neg,
+                .normal = .{ 0, -1, 0 },
                 .pos = .{ .{ px, py, pz1 }, .{ px1, py, pz1 }, .{ px1, py, pz }, .{ px, py, pz } },
                 .uv = .{ .{ tu52, tv16 }, .{ tu48, tv16 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
             },
             .{
-                .face = .z_neg,
+                .normal = .{ 0, 0, -1 },
                 .pos = .{ .{ px, py, pz }, .{ px1, py, pz }, .{ px1, py1, pz }, .{ px, py1, pz } },
                 .uv = .{ .{ tu48, tv32 }, .{ tu44, tv32 }, .{ tu44, tv20 }, .{ tu48, tv20 } },
             },
             .{
-                .face = .z_pos,
+                .normal = .{ 0, 0, 1 },
                 .pos = .{ .{ px1, py, pz1 }, .{ px, py, pz1 }, .{ px, py1, pz1 }, .{ px1, py1, pz1 } },
                 .uv = .{ .{ tu56, tv32 }, .{ tu52, tv32 }, .{ tu52, tv20 }, .{ tu56, tv20 } },
             },
             .{
-                .face = .x_pos,
+                .normal = .{ 1, 0, 0 },
                 .pos = .{ .{ px1, py, pz }, .{ px1, py, pz1 }, .{ px1, py1, pz1 }, .{ px1, py1, pz } },
                 .uv = .{ .{ tu44, tv32 }, .{ tu40, tv32 }, .{ tu40, tv20 }, .{ tu44, tv20 } },
             },
             .{
-                .face = .x_neg,
+                .normal = .{ -1, 0, 0 },
                 .pos = .{ .{ px, py, pz1 }, .{ px, py, pz }, .{ px, py1, pz }, .{ px, py1, pz1 } },
                 .uv = .{ .{ tu52, tv32 }, .{ tu48, tv32 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
             },
         };
 
+        const pose_rot = Math.Mat4.rotation_y(ArmRotY)
+            .mul(Math.Mat4.rotation_z(ArmRotZ))
+            .mul(Math.Mat4.rotation_x(ArmRotX))
+            .mul(Math.Mat4.rotation_y(Yaw));
         for (arm_faces) |af| {
-            const base_col = face_mod.face_color(af.face);
+            const ny = (af.normal[0] * pose_rot.data[0][1]) +
+                (af.normal[1] * pose_rot.data[1][1]) +
+                (af.normal[2] * pose_rot.data[2][1]);
+            const shade_f = Math.clamp(0.80 + (0.20 * ny), 0.0, 1.0);
+            const c: u32 = @intFromFloat(Math.round(shade_f * 255.0));
+            const base_col: u32 = 0xFF000000 | (c << 16) | (c << 8) | c;
             const col: u32 = if (shadowed) face_mod.apply_shadow(base_col) else base_col;
             self.mesh_data.add_quad_assume_capacity(
                 .{ .pos = af.pos[0], .uv = af.uv[0], .color = col },
@@ -305,15 +314,13 @@ pub fn draw(
         const arm_rot = Math.Mat4.rotation_y(ArmRotY)
             .mul(Math.Mat4.rotation_z(ArmRotZ))
             .mul(Math.Mat4.rotation_x(ArmRotX));
-        const arm_off = Math.Mat4.translation(ArmOffsetX, ArmOffsetY, 0);
         const trans = Math.Mat4.translation(
-            BaseX + anim.dx - camera.bob_hor,
+            ArmBaseX + anim.dx - camera.bob_hor,
             ArmBaseY + anim.dy - camera.bob_ver,
-            BaseZ + anim.dz - camera.bob_hor,
+            ArmBaseZ + anim.dz - camera.bob_hor,
         );
         break :blk sca
             .mul(arm_rot)
-            .mul(arm_off)
             .mul(rot_x)
             .mul(rot_y)
             .mul(trans)
