@@ -1046,7 +1046,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     if (!self.paused) {
         const slot = self.player.hotbar[self.player.selected_slot];
         const slot_block: core.blocks.Block = if (slot.count == 0) .air else slot.block;
-        self.held.update(dt, slot_block, player_in_shadow(&self.player));
+        self.held.update(dt, slot_block, player_in_shadow(&self.player), &self.player.camera);
 
         if (self.player.selected_slot != self.prev_selected_slot) {
             self.prev_selected_slot = self.player.selected_slot;

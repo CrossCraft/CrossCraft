@@ -58,7 +58,13 @@ const DigPitchRad: f32 = -20.0 * std.math.pi / 180.0;
 
 const QuadCapacity: usize = 6;
 const VertCapacity: usize = QuadCapacity * 6;
+const VertsPerQuad: usize = if (Rendering.mesh.indexing_enabled) 4 else 6;
 const Sentinel: Block = @fromBackingInt(@intCast(0xFF));
+
+// Dual directional weights solved from face.zig's axis shades (+Y=1.0, +-Z=0.8, +-X=0.6, -Y=0.5).
+const LightAmbient: f32 = 0.5;
+const Light0 = [3]f32{ 0.1, 0.25, -0.3 };
+const Light1 = [3]f32{ -0.1, 0.25, 0.3 };
 
 const SwingKind = enum { idle, place, dig };
 
@@ -117,67 +123,120 @@ pub fn trigger_place(self: *BlockHand) void {
     self.prev_swing_y = 0;
 }
 
-pub fn update(self: *BlockHand, dt: f32, current_block: Block, shadowed: bool) void {
+pub fn update(self: *BlockHand, dt: f32, current_block: Block, shadowed: bool, camera: *const Camera) void {
     assert(dt >= 0);
 
+    var rebuilt = false;
+
     if (self.cached_block == Sentinel) {
-        self.rebuild(current_block, shadowed);
+        self.rebuild(current_block);
         self.cached_block = current_block;
         self.pending_block = current_block;
         self.cached_shadowed = shadowed;
-        return;
-    }
-
-    // Defer tint changes during a dig; its completion rebuilds the mesh.
-    if (shadowed != self.cached_shadowed and self.swing_kind != .dig) {
-        self.rebuild(self.cached_block, shadowed);
-        self.cached_shadowed = shadowed;
-    }
-
-    if (current_block != self.pending_block) {
-        self.pending_block = current_block;
-        if (self.swing_kind == .idle) {
-            self.swing_kind = .place;
-            self.swing_period = PlacePeriod;
-            self.swing_time = 0;
-            self.prev_swing_y = 0;
-        } else {
-            self.swing_kind = .place;
-            self.swing_period = PlacePeriod;
-            self.swing_time = PlacePeriod * 0.5;
-            self.prev_swing_y = SwingAmplitudeY;
-        }
-    }
-
-    if (self.swing_kind == .idle) return;
-    self.swing_time += dt;
-
-    if (self.swing_time >= self.swing_period) {
-        if (self.cached_block != self.pending_block or self.cached_shadowed != shadowed) {
-            self.rebuild(self.pending_block, shadowed);
-            self.cached_block = self.pending_block;
+        rebuilt = true;
+    } else {
+        // Defer tint changes during a dig; its completion catches up.
+        if (shadowed != self.cached_shadowed and self.swing_kind != .dig) {
             self.cached_shadowed = shadowed;
         }
-        self.swing_kind = .idle;
-        self.swing_time = 0;
-        self.prev_swing_y = 0;
-        return;
+
+        if (current_block != self.pending_block) {
+            self.pending_block = current_block;
+            if (self.swing_kind == .idle) {
+                self.swing_kind = .place;
+                self.swing_period = PlacePeriod;
+                self.swing_time = 0;
+                self.prev_swing_y = 0;
+            } else {
+                self.swing_kind = .place;
+                self.swing_period = PlacePeriod;
+                self.swing_time = PlacePeriod * 0.5;
+                self.prev_swing_y = SwingAmplitudeY;
+            }
+        }
+
+        if (self.swing_kind != .idle) {
+            self.swing_time += dt;
+
+            if (self.swing_time >= self.swing_period) {
+                if (self.cached_block != self.pending_block) {
+                    self.rebuild(self.pending_block);
+                    self.cached_block = self.pending_block;
+                    rebuilt = true;
+                }
+                self.cached_shadowed = shadowed;
+                self.swing_kind = .idle;
+                self.swing_time = 0;
+                self.prev_swing_y = 0;
+            } else if (self.swing_kind == .place) {
+                // Swap blocks as the place swing starts rising from its trough.
+                const t = self.swing_time / self.swing_period;
+                const swing_y = SwingAmplitudeY * Math.sin(t * std.math.pi);
+                if (swing_y > self.prev_swing_y and self.cached_block != self.pending_block) {
+                    self.rebuild(self.pending_block);
+                    self.cached_block = self.pending_block;
+                    self.cached_shadowed = shadowed;
+                    rebuilt = true;
+                }
+                self.prev_swing_y = swing_y;
+            }
+        }
     }
 
-    // Swap blocks as the place swing starts rising from its trough.
-    if (self.swing_kind == .place) {
-        const t = self.swing_time / self.swing_period;
-        const swing_y = SwingAmplitudeY * Math.sin(t * std.math.pi);
-        if (swing_y > self.prev_swing_y and self.cached_block != self.pending_block) {
-            self.rebuild(self.pending_block, shadowed);
-            self.cached_block = self.pending_block;
-            self.cached_shadowed = shadowed;
+    const is_arm = self.cached_block.is_air();
+    const is_cross = !is_arm and self.cached_block.mesh_props().cross;
+    const apply_shadow = self.cached_shadowed and (is_arm or !self.cached_block.mesh_props().emits_light);
+
+    const anim = self.compute_anim();
+    const base_rot = Math.Mat4.rotation_x(anim.pitch)
+        .mul(Math.Mat4.rotation_y(Yaw + anim.yaw))
+        .mul(Math.Mat4.rotation_x(-camera.pitch))
+        .mul(Math.Mat4.rotation_y(camera.yaw));
+    const rot = if (is_arm)
+        Math.Mat4.rotation_y(ArmRotY)
+            .mul(Math.Mat4.rotation_z(ArmRotZ))
+            .mul(Math.Mat4.rotation_x(ArmRotX))
+            .mul(base_rot)
+    else
+        base_rot;
+
+    // Matches rebuild quad order: x_neg, x_pos, y_neg, y_pos, z_neg, z_pos.
+    // Cross sprites share the upward normal (+Y, row 1) across all 4 quads.
+    const face_axes = [6]struct { row: usize, sign: f32 }{
+        .{ .row = 0, .sign = -1.0 },
+        .{ .row = 0, .sign = 1.0 },
+        .{ .row = 1, .sign = -1.0 },
+        .{ .row = 1, .sign = 1.0 },
+        .{ .row = 2, .sign = -1.0 },
+        .{ .row = 2, .sign = 1.0 },
+    };
+    const axes = if (is_cross) face_axes[3..4] else face_axes[0..6];
+    const verts_per_group: usize = if (is_cross) 4 * VertsPerQuad else VertsPerQuad;
+    const verts = self.mesh_data.vertices.items;
+    assert(verts.len == axes.len * verts_per_group);
+
+    var dirty = rebuilt;
+    for (axes, 0..) |fa, i| {
+        const nx = rot.data[fa.row][0] * fa.sign;
+        const ny = rot.data[fa.row][1] * fa.sign;
+        const nz = rot.data[fa.row][2] * fa.sign;
+        const d0 = Math.max(0.0, (nx * Light0[0]) + (ny * Light0[1]) + (nz * Light0[2]));
+        const d1 = Math.max(0.0, (nx * Light1[0]) + (ny * Light1[1]) + (nz * Light1[2]));
+        const shade_f = Math.min(1.0, LightAmbient + d0 + d1);
+        const c: u32 = @intFromFloat(Math.round(shade_f * 255.0));
+        const base_col: u32 = 0xFF000000 | (c << 16) | (c << 8) | c;
+        const col: u32 = if (apply_shadow) face_mod.apply_shadow(base_col) else base_col;
+        const base = i * verts_per_group;
+        if (rebuilt or verts[base].color != col) {
+            for (verts[base .. base + verts_per_group]) |*v| v.color = col;
+            dirty = true;
         }
-        self.prev_swing_y = swing_y;
     }
+
+    if (dirty) self.mesh.update(&self.mesh_data);
 }
 
-fn rebuild(self: *BlockHand, block: Block, shadowed: bool) void {
+fn rebuild(self: *BlockHand, block: Block) void {
     self.mesh_data.clear_retaining_capacity();
     if (block.is_air()) {
         // Classic 64x32 right-arm box centered at origin, facing -Z (front = -Z, outer = +X).
@@ -197,90 +256,66 @@ fn rebuild(self: *BlockHand, block: Block, shadowed: bool) void {
         const pz: i16 = -ArmHalfW;
         const pz1: i16 = ArmHalfW;
 
-        const ArmFace = struct { normal: [3]f32, pos: [4][3]i16, uv: [4][2]i16 };
+        // Emitted in Face order (x_neg, x_pos, y_neg, y_pos, z_neg, z_pos) to share update()'s shading loop.
+        const ArmFace = struct { pos: [4][3]i16, uv: [4][2]i16 };
         const arm_faces = [_]ArmFace{
             .{
-                .normal = .{ 0, 1, 0 },
-                .pos = .{ .{ px, py1, pz }, .{ px1, py1, pz }, .{ px1, py1, pz1 }, .{ px, py1, pz1 } },
-                .uv = .{ .{ tu48, tv20 }, .{ tu44, tv20 }, .{ tu44, tv16 }, .{ tu48, tv16 } },
+                .pos = .{ .{ px, py, pz1 }, .{ px, py, pz }, .{ px, py1, pz }, .{ px, py1, pz1 } },
+                .uv = .{ .{ tu52, tv32 }, .{ tu48, tv32 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
             },
             .{
-                .normal = .{ 0, -1, 0 },
-                .pos = .{ .{ px, py, pz1 }, .{ px1, py, pz1 }, .{ px1, py, pz }, .{ px, py, pz } },
-                .uv = .{ .{ tu52, tv16 }, .{ tu48, tv16 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
-            },
-            .{
-                .normal = .{ 0, 0, -1 },
-                .pos = .{ .{ px, py, pz }, .{ px1, py, pz }, .{ px1, py1, pz }, .{ px, py1, pz } },
-                .uv = .{ .{ tu48, tv32 }, .{ tu44, tv32 }, .{ tu44, tv20 }, .{ tu48, tv20 } },
-            },
-            .{
-                .normal = .{ 0, 0, 1 },
-                .pos = .{ .{ px1, py, pz1 }, .{ px, py, pz1 }, .{ px, py1, pz1 }, .{ px1, py1, pz1 } },
-                .uv = .{ .{ tu56, tv32 }, .{ tu52, tv32 }, .{ tu52, tv20 }, .{ tu56, tv20 } },
-            },
-            .{
-                .normal = .{ 1, 0, 0 },
                 .pos = .{ .{ px1, py, pz }, .{ px1, py, pz1 }, .{ px1, py1, pz1 }, .{ px1, py1, pz } },
                 .uv = .{ .{ tu44, tv32 }, .{ tu40, tv32 }, .{ tu40, tv20 }, .{ tu44, tv20 } },
             },
             .{
-                .normal = .{ -1, 0, 0 },
-                .pos = .{ .{ px, py, pz1 }, .{ px, py, pz }, .{ px, py1, pz }, .{ px, py1, pz1 } },
-                .uv = .{ .{ tu52, tv32 }, .{ tu48, tv32 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
+                .pos = .{ .{ px, py, pz1 }, .{ px1, py, pz1 }, .{ px1, py, pz }, .{ px, py, pz } },
+                .uv = .{ .{ tu52, tv16 }, .{ tu48, tv16 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
+            },
+            .{
+                .pos = .{ .{ px, py1, pz }, .{ px1, py1, pz }, .{ px1, py1, pz1 }, .{ px, py1, pz1 } },
+                .uv = .{ .{ tu48, tv20 }, .{ tu44, tv20 }, .{ tu44, tv16 }, .{ tu48, tv16 } },
+            },
+            .{
+                .pos = .{ .{ px, py, pz }, .{ px1, py, pz }, .{ px1, py1, pz }, .{ px, py1, pz } },
+                .uv = .{ .{ tu48, tv32 }, .{ tu44, tv32 }, .{ tu44, tv20 }, .{ tu48, tv20 } },
+            },
+            .{
+                .pos = .{ .{ px1, py, pz1 }, .{ px, py, pz1 }, .{ px, py1, pz1 }, .{ px1, py1, pz1 } },
+                .uv = .{ .{ tu56, tv32 }, .{ tu52, tv32 }, .{ tu52, tv20 }, .{ tu56, tv20 } },
             },
         };
 
-        const pose_rot = Math.Mat4.rotation_y(ArmRotY)
-            .mul(Math.Mat4.rotation_z(ArmRotZ))
-            .mul(Math.Mat4.rotation_x(ArmRotX))
-            .mul(Math.Mat4.rotation_y(Yaw));
         for (arm_faces) |af| {
-            const ny = (af.normal[0] * pose_rot.data[0][1]) +
-                (af.normal[1] * pose_rot.data[1][1]) +
-                (af.normal[2] * pose_rot.data[2][1]);
-            const shade_f = Math.clamp(0.80 + (0.20 * ny), 0.0, 1.0);
-            const c: u32 = @intFromFloat(Math.round(shade_f * 255.0));
-            const base_col: u32 = 0xFF000000 | (c << 16) | (c << 8) | c;
-            const col: u32 = if (shadowed) face_mod.apply_shadow(base_col) else base_col;
             self.mesh_data.add_quad_assume_capacity(
-                .{ .pos = af.pos[0], .uv = af.uv[0], .color = col },
-                .{ .pos = af.pos[3], .uv = af.uv[3], .color = col },
-                .{ .pos = af.pos[2], .uv = af.uv[2], .color = col },
-                .{ .pos = af.pos[1], .uv = af.uv[1], .color = col },
+                .{ .pos = af.pos[0], .uv = af.uv[0], .color = 0 },
+                .{ .pos = af.pos[3], .uv = af.uv[3], .color = 0 },
+                .{ .pos = af.pos[2], .uv = af.uv[2], .color = 0 },
+                .{ .pos = af.pos[1], .uv = af.uv[1], .color = 0 },
             );
         }
 
         assert(self.mesh_data.vertices.items.len <= VertCapacity);
-        self.mesh.update(&self.mesh_data);
         return;
     }
-    const p = block.mesh_props();
-    const shade = shadowed and !p.emits_light;
 
+    const p = block.mesh_props();
     if (p.cross) {
         const tile = block.face_tile(.y_pos);
-        face_mod.emit_cross(&self.mesh_data, 0, 0, 0, tile, &self.atlas, shade);
+        face_mod.emit_cross(&self.mesh_data, 0, 0, 0, tile, &self.atlas, false);
     } else {
         const is_slab = p.slab;
         const faces = [_]Face{ .x_neg, .x_pos, .y_neg, .y_pos, .z_neg, .z_pos };
         for (faces) |face| {
             const tile = block.face_tile(face);
             if (is_slab) {
-                face_mod.emit_slab_face(&self.mesh_data, face, 0, 0, 0, tile, &self.atlas, shade);
+                face_mod.emit_slab_face(&self.mesh_data, face, 0, 0, 0, tile, &self.atlas, false);
             } else {
-                face_mod.emit_face(&self.mesh_data, face, 0, 0, 0, tile, &self.atlas, shade);
+                face_mod.emit_face(&self.mesh_data, face, 0, 0, 0, tile, &self.atlas, false);
             }
         }
     }
 
-    const uniform: u32 = if (shade) face_mod.apply_shadow(0xFFCCCCCC) else 0xFFCCCCCC;
-    for (self.mesh_data.vertices.items) |*v| {
-        v.color = uniform;
-    }
-
     assert(self.mesh_data.vertices.items.len <= VertCapacity);
-    self.mesh.update(&self.mesh_data);
 }
 
 pub fn draw(
