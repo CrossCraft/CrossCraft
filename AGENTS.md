@@ -37,3 +37,4 @@ A file for [guiding coding agents](https://agents.md/).
 - Use tests temporarily to verify behavior, but do not leave unit tests around UNLESS this is a bug fix / regression test fixing misbehavior from before this session.
 - Comments must describe why something exists, not what it does. Prefer terse or no comments unless necessary.
 - If a function helper would be used less than 3 times, excluding tests, inline it.
+- Never use code, algorithms, or magic numbers/constants copied or recalled from Mojang / Minecraft. All values must be derived from first principles, CrossCraft's own codebase, or permissively licensed sources documented in `THIRD_PARTY_NOTICES.md` (and update `THIRD_PARTY_NOTICES.md` whenever adapting third-party code).
