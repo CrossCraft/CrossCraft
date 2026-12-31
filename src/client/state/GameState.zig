@@ -1044,7 +1044,8 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
     }
 
     if (!self.paused) {
-        const slot_block = self.player.hotbar[self.player.selected_slot].block;
+        const slot = self.player.hotbar[self.player.selected_slot];
+        const slot_block: core.blocks.Block = if (slot.count == 0) .air else slot.block;
         self.held.update(dt, slot_block, player_in_shadow(&self.player));
 
         if (self.player.selected_slot != self.prev_selected_slot) {
@@ -1339,7 +1340,7 @@ fn draw(ctx: *anyopaque, engine: *Engine, _: f32, _: *const Util.BudgetContext) 
     self.world.draw_fluid_pass(&world);
 
     if (!self.hud_hidden) {
-        self.held.draw(ResourcePack.get_tex(.terrain), &self.player.camera, &world);
+        self.held.draw(ResourcePack.get_tex(.terrain), ResourcePack.get_tex(.char), &self.player.camera, &world);
     }
 
     // UI layers stack in draw order: sprite, block-icon, then text. Without depth testing they need no depth clear between them.

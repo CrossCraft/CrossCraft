@@ -1,6 +1,8 @@
 // Portions adapted from ClassiCube (https://github.com/ClassiCube/ClassiCube) by UnknownShadow200.
 // - Dig animation: primarily from wiki algorithm descriptions
 //   (https://github.com/ClassiCube/ClassiCube/wiki/Dig-animation-details)
+// - First-person arm pose, UV layout, and empty-hand swing: adapted from
+//   src/HeldBlockRenderer.c and src/Model.c (Model_RenderArm, Model_DrawArmPart, BoxDesc_BuildBox).
 // - Physics & view-bob: cross-referenced in part from source code.
 // See THIRD_PARTY_NOTICES.md for the full BSD 3-Clause license text.
 //
@@ -30,12 +32,24 @@ const HeldScale: f32 = 0.4;
 const Yaw: f32 = std.math.pi / 4.0;
 const BaseX: f32 = 0.56;
 const BaseY: f32 = -0.52;
+const ArmBaseY: f32 = -0.72;
 const BaseZ: f32 = -0.72;
 const HeldYLift: f32 = 0.1;
 
+// Right arm dimensions (4x12x4 skin pixels = 0.25x0.75x0.25 blocks) in SNORM16.
+const ArmHalfW: i16 = 256;
+const ArmHalfH: i16 = 768;
+
+// ClassiCube Model_RenderArm / Model_DrawArmPart (non-ClassicArms) pose.
+const ArmRotX: f32 = -20.0 * std.math.pi / 180.0;
+const ArmRotY: f32 = -70.0 * std.math.pi / 180.0;
+const ArmRotZ: f32 = 135.0 * std.math.pi / 180.0;
+const ArmOffsetX: f32 = 0.10;
+const ArmOffsetY: f32 = 6.0 / 16.0 - 0.26;
+
 const PlacePeriod: f32 = 0.25;
 const DigPeriod: f32 = 0.35;
-const SwingAmplitudeY: f32 = -0.3;
+const SwingAmplitudeY: f32 = -0.4;
 const DigAmpX: f32 = -0.4;
 const DigAmpY: f32 = 0.2;
 const DigAmpZ: f32 = -0.2;
@@ -166,6 +180,69 @@ pub fn update(self: *BlockHand, dt: f32, current_block: Block, shadowed: bool) v
 fn rebuild(self: *BlockHand, block: Block, shadowed: bool) void {
     self.mesh_data.clear_retaining_capacity();
     if (block.is_air()) {
+        // Classic 64x32 right-arm box centered at origin, facing -Z (front = -Z, outer = +X).
+        const tu40: i16 = @intCast(40 * 32767 / 64);
+        const tu44: i16 = @intCast(44 * 32767 / 64);
+        const tu48: i16 = @intCast(48 * 32767 / 64);
+        const tu52: i16 = @intCast(52 * 32767 / 64);
+        const tu56: i16 = @intCast(56 * 32767 / 64);
+        const tv16: i16 = @intCast(16 * 32767 / 32);
+        const tv20: i16 = @intCast(20 * 32767 / 32);
+        const tv32: i16 = 32767;
+
+        const px: i16 = -ArmHalfW;
+        const px1: i16 = ArmHalfW;
+        const py: i16 = -ArmHalfH;
+        const py1: i16 = ArmHalfH;
+        const pz: i16 = -ArmHalfW;
+        const pz1: i16 = ArmHalfW;
+
+        const ArmFace = struct { face: Face, pos: [4][3]i16, uv: [4][2]i16 };
+        const arm_faces = [_]ArmFace{
+            .{
+                .face = .y_pos,
+                .pos = .{ .{ px, py1, pz }, .{ px1, py1, pz }, .{ px1, py1, pz1 }, .{ px, py1, pz1 } },
+                .uv = .{ .{ tu48, tv20 }, .{ tu44, tv20 }, .{ tu44, tv16 }, .{ tu48, tv16 } },
+            },
+            .{
+                .face = .y_neg,
+                .pos = .{ .{ px, py, pz1 }, .{ px1, py, pz1 }, .{ px1, py, pz }, .{ px, py, pz } },
+                .uv = .{ .{ tu52, tv16 }, .{ tu48, tv16 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
+            },
+            .{
+                .face = .z_neg,
+                .pos = .{ .{ px, py, pz }, .{ px1, py, pz }, .{ px1, py1, pz }, .{ px, py1, pz } },
+                .uv = .{ .{ tu48, tv32 }, .{ tu44, tv32 }, .{ tu44, tv20 }, .{ tu48, tv20 } },
+            },
+            .{
+                .face = .z_pos,
+                .pos = .{ .{ px1, py, pz1 }, .{ px, py, pz1 }, .{ px, py1, pz1 }, .{ px1, py1, pz1 } },
+                .uv = .{ .{ tu56, tv32 }, .{ tu52, tv32 }, .{ tu52, tv20 }, .{ tu56, tv20 } },
+            },
+            .{
+                .face = .x_pos,
+                .pos = .{ .{ px1, py, pz }, .{ px1, py, pz1 }, .{ px1, py1, pz1 }, .{ px1, py1, pz } },
+                .uv = .{ .{ tu44, tv32 }, .{ tu40, tv32 }, .{ tu40, tv20 }, .{ tu44, tv20 } },
+            },
+            .{
+                .face = .x_neg,
+                .pos = .{ .{ px, py, pz1 }, .{ px, py, pz }, .{ px, py1, pz }, .{ px, py1, pz1 } },
+                .uv = .{ .{ tu52, tv32 }, .{ tu48, tv32 }, .{ tu48, tv20 }, .{ tu52, tv20 } },
+            },
+        };
+
+        for (arm_faces) |af| {
+            const base_col = face_mod.face_color(af.face);
+            const col: u32 = if (shadowed) face_mod.apply_shadow(base_col) else base_col;
+            self.mesh_data.add_quad_assume_capacity(
+                .{ .pos = af.pos[0], .uv = af.uv[0], .color = col },
+                .{ .pos = af.pos[3], .uv = af.uv[3], .color = col },
+                .{ .pos = af.pos[2], .uv = af.uv[2], .color = col },
+                .{ .pos = af.pos[1], .uv = af.uv[1], .color = col },
+            );
+        }
+
+        assert(self.mesh_data.vertices.items.len <= VertCapacity);
         self.mesh.update(&self.mesh_data);
         return;
     }
@@ -197,46 +274,73 @@ fn rebuild(self: *BlockHand, block: Block, shadowed: bool) void {
     self.mesh.update(&self.mesh_data);
 }
 
-pub fn draw(self: *BlockHand, terrain: *const Rendering.Texture, camera: *const Camera, base: *const Rendering.RenderState) void {
-    if (self.cached_block.is_air() or self.mesh_data.vertices.items.len == 0) return;
+pub fn draw(
+    self: *BlockHand,
+    terrain: *const Rendering.Texture,
+    char_tex: *const Rendering.Texture,
+    camera: *const Camera,
+    base: *const Rendering.RenderState,
+) void {
+    if (self.cached_block == Sentinel or self.mesh_data.vertices.items.len == 0) return;
 
+    const is_arm = self.cached_block.is_air();
     Rendering.gfx.api.clear_depth();
 
     var state = base.*;
-    state.texture = terrain.handle;
+    state.texture = if (is_arm) char_tex.handle else terrain.handle;
     const hand_fov: f32 = 70.0 * std.math.pi / 180.0;
     if (camera.fov != hand_fov) state.proj = projection(hand_fov);
     Rendering.set_state(&state);
 
     const anim = self.compute_anim();
-    const held_p = self.cached_block.mesh_props();
-    const y_lift: f32 = if (held_p.slab or held_p.cross) HeldYLift else 0;
-
-    const scale = WorldUnitScale * HeldScale;
-    const half: f32 = HeldScale * 0.5;
-
-    const sca = Math.Mat4.scaling(scale, scale, scale);
-    const center = Math.Mat4.translation(-half, -half, -half);
     const rot_x = Math.Mat4.rotation_x(anim.pitch);
     const rot_y = Math.Mat4.rotation_y(Yaw + anim.yaw);
-    const trans = Math.Mat4.translation(
-        BaseX + anim.dx - camera.bob_hor,
-        BaseY + anim.dy + y_lift - camera.bob_ver,
-        BaseZ + anim.dz - camera.bob_hor,
-    );
-
     const view_rx_inv = Math.Mat4.rotation_x(-camera.pitch);
     const view_ry_inv = Math.Mat4.rotation_y(camera.yaw);
     const view_t_inv = Math.Mat4.translation(camera.x, camera.y, camera.z);
 
-    const model = sca
-        .mul(center)
-        .mul(rot_x)
-        .mul(rot_y)
-        .mul(trans)
-        .mul(view_rx_inv)
-        .mul(view_ry_inv)
-        .mul(view_t_inv);
+    const model = if (is_arm) blk: {
+        const sca = Math.Mat4.scaling(WorldUnitScale, WorldUnitScale, WorldUnitScale);
+        // ClassiCube Model_DrawArmPart uses YZX local rotation order.
+        const arm_rot = Math.Mat4.rotation_y(ArmRotY)
+            .mul(Math.Mat4.rotation_z(ArmRotZ))
+            .mul(Math.Mat4.rotation_x(ArmRotX));
+        const arm_off = Math.Mat4.translation(ArmOffsetX, ArmOffsetY, 0);
+        const trans = Math.Mat4.translation(
+            BaseX + anim.dx - camera.bob_hor,
+            ArmBaseY + anim.dy - camera.bob_ver,
+            BaseZ + anim.dz - camera.bob_hor,
+        );
+        break :blk sca
+            .mul(arm_rot)
+            .mul(arm_off)
+            .mul(rot_x)
+            .mul(rot_y)
+            .mul(trans)
+            .mul(view_rx_inv)
+            .mul(view_ry_inv)
+            .mul(view_t_inv);
+    } else blk: {
+        const held_p = self.cached_block.mesh_props();
+        const y_lift: f32 = if (held_p.slab or held_p.cross) HeldYLift else 0;
+        const scale = WorldUnitScale * HeldScale;
+        const half: f32 = HeldScale * 0.5;
+        const sca = Math.Mat4.scaling(scale, scale, scale);
+        const center = Math.Mat4.translation(-half, -half, -half);
+        const trans = Math.Mat4.translation(
+            BaseX + anim.dx - camera.bob_hor,
+            BaseY + anim.dy + y_lift - camera.bob_ver,
+            BaseZ + anim.dz - camera.bob_hor,
+        );
+        break :blk sca
+            .mul(center)
+            .mul(rot_x)
+            .mul(rot_y)
+            .mul(trans)
+            .mul(view_rx_inv)
+            .mul(view_ry_inv)
+            .mul(view_t_inv);
+    };
     self.mesh.draw(&model);
 }
 

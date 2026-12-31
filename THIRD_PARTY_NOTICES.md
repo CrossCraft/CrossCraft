@@ -7,7 +7,7 @@ This file contains licensing information for third-party code, algorithms, and d
 
 Aether-Engine is not covered by these notices.
 
-## ClassiCube (Dig Animation, Physics, View Bob, and Isometric Block Drawer)
+## ClassiCube (Dig Animation, First-Person Hand, Physics, View Bob, and Isometric Block Drawer)
 
 Certain portions of this software were adapted from ClassiCube by UnknownShadow200.
 
@@ -15,6 +15,9 @@ Certain portions of this software were adapted from ClassiCube by UnknownShadow2
 
 - Dig animation: primarily from the official ClassiCube wiki descriptions
   - <https://github.com/ClassiCube/ClassiCube/wiki/Dig-animation-details>
+- First-person hand pose, arm box UV mapping, and empty-hand swing: adapted from ClassiCube's HeldBlockRenderer and Model arm rendering
+  - <https://github.com/ClassiCube/ClassiCube/blob/master/src/HeldBlockRenderer.c>
+  - <https://github.com/ClassiCube/ClassiCube/blob/master/src/Model.c>
 - Physics and view-bob code: cross-referenced in part from the ClassiCube source code.
 - Isometric block drawer (hotbar): adapted from ClassiCube's IsometricDrawer
   - <https://github.com/ClassiCube/ClassiCube/blob/master/src/IsometricDrawer.c>
