@@ -190,30 +190,24 @@ fn init(ctx: *anyopaque, engine: *Engine) anyerror!void {
         .singleplayer => &self.fake_conn.client_writer,
         .multiplayer => &Session.mp_writer.interface,
     };
-    if (self.conn.take_position()) |pose| {
-        try self.player.init(
-            @as(f32, @floatFromInt(pose.x)) / 32.0,
-            @as(f32, @floatFromInt(pose.y)) / 32.0,
-            @as(f32, @floatFromInt(pose.z)) / 32.0,
-            player_writer,
-            self.game_mode,
-        );
-        self.player.apply_server_position(pose);
-    } else {
-        // Handshake has not landed yet. Fall back to the world center at
-        // eye-level-ish rather than a fixed position, so tiny worlds do not
-        // start on their edge; the spawn packet corrects this on arrival.
-        const dims = World.provider.dims();
-        try self.player.init(
-            @as(f32, @floatFromInt(dims.length / 2)),
-            @as(f32, @floatFromInt(dims.height - 20)),
-            @as(f32, @floatFromInt(dims.depth / 2)),
-            player_writer,
-            self.game_mode,
-        );
+    // Fall back to the world center if the handshake has not landed yet;
+    // queued spawn/position events immediately overwrite this when present.
+    const dims = World.provider.dims();
+    try self.player.init(
+        @as(f32, @floatFromInt(dims.length / 2)),
+        @as(f32, @floatFromInt(dims.height - 20)),
+        @as(f32, @floatFromInt(dims.depth / 2)),
+        player_writer,
+        self.game_mode,
+    );
+    while (self.conn.pop_player_event()) |ev| {
+        switch (ev) {
+            .position => |pose| self.player.apply_server_position(pose),
+            .survival_data => |stats| self.player.apply_survival_data(stats),
+            .survival_inventory => |inv| self.player.apply_survival_inventory(inv),
+            .damage => |dmg| if (dmg.pid == -1) self.player.apply_damage(dmg),
+        }
     }
-    if (self.conn.take_survival_data()) |stats| self.player.apply_survival_data(stats);
-    if (self.conn.take_survival_inventory()) |inv| self.player.apply_survival_inventory(inv);
     self.player.camera.fov = Options.current.fov * std.math.pi / 180.0;
 
     const render_alloc = engine.allocator(.render);
@@ -429,6 +423,7 @@ fn deinit(ctx: *anyopaque, engine: *Engine) void {
 
 fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
+    if (!self.player.is_dead()) self.player.send_position(Session.mode == .multiplayer);
     if (Session.mode == .singleplayer) {
         Server.drain_local_packets();
         Server.tick();
@@ -438,7 +433,6 @@ fn tick(ctx: *anyopaque, engine: *Engine) anyerror!void {
         try self.ensure_sp_compressor_started(engine);
     }
     ResourcePack.tick_animations();
-    send_player_position(&self.player);
 }
 
 fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
@@ -449,44 +443,6 @@ fn ensure_sp_compressor_started(self: *@This(), _: *Engine) !void {
     // and initial memory report have completed.
     try CompressWorker.start("world_compress");
     self.compressor_started = true;
-}
-
-fn send_player_position(player: *Player) void {
-    const eye_y = player.pos_y + collision.EyeHeight;
-    const x_fp: u16 = fp_coord(player.pos_x);
-    const y_fp: u16 = fp_coord(eye_y);
-    const z_fp: u16 = fp_coord(player.pos_z);
-
-    // Camera yaw is CCW; Classic yaw is CW with the same zero point.
-    const yaw_u8 = angle_to_classic_u8(-player.camera.yaw);
-    const pitch_u8 = angle_to_classic_u8(player.camera.pitch);
-
-    // Retry buffered chat/block packets after PSP ENOBUFS before adding newer positions.
-    if (Session.mode == .multiplayer and Session.mp_writer.interface.end > 0) {
-        player.writer.flush() catch {};
-        return;
-    }
-
-    proto.send_position_to_server(player.writer, -1, x_fp, y_fp, z_fp, yaw_u8, pitch_u8) catch return;
-    player.writer.flush() catch {};
-}
-
-fn fp_coord(v: f32) u16 {
-    const scaled = v * 32.0;
-    if (scaled < 0.0) return 0;
-    if (scaled > 65535.0) return 65535;
-    return @intFromFloat(scaled);
-}
-
-fn angle_to_classic_u8(angle: f32) u8 {
-    const tau: f32 = std.math.tau;
-    var normalized = angle;
-    while (normalized < 0.0) normalized += tau;
-    while (normalized >= tau) normalized -= tau;
-    const scaled = normalized * (256.0 / tau);
-    if (scaled <= 0.0) return 0;
-    if (scaled >= 255.0) return 255;
-    return @intFromFloat(scaled);
 }
 
 fn focus_lost_this_frame(sys: *ae_input.InputSystem) bool {
@@ -876,11 +832,13 @@ fn begin_game_ui(self: *@This(), list: *UiDrawList, ui_state: *UiState, in: *con
 fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContext) anyerror!void {
     var self = Util.ctx_to_self(@This(), ctx);
 
-    if (self.conn.take_position()) |pose| self.player.apply_server_position(pose);
-    if (self.conn.take_survival_data()) |stats| self.player.apply_survival_data(stats);
-    if (self.conn.take_survival_inventory()) |inv| self.player.apply_survival_inventory(inv);
-    while (self.conn.pop_damage_event()) |ev| {
-        if (ev.pid == -1) self.player.apply_damage(ev);
+    while (self.conn.pop_player_event()) |ev| {
+        switch (ev) {
+            .position => |pose| self.player.apply_server_position(pose),
+            .survival_data => |stats| self.player.apply_survival_data(stats),
+            .survival_inventory => |inv| self.player.apply_survival_inventory(inv),
+            .damage => |dmg| if (dmg.pid == -1) self.player.apply_damage(dmg),
+        }
     }
 
     if (!self.dead and self.player.is_dead()) {
@@ -939,6 +897,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
             .respawn => {
                 proto.send_respawn_to_server(self.player.writer) catch {};
                 self.player.writer.flush() catch {};
+                if (Session.mode == .singleplayer) Server.drain_local_packets();
             },
             .quit => {
                 self.dead = false;
@@ -1020,6 +979,7 @@ fn update(ctx: *anyopaque, engine: *Engine, dt: f32, _: *const Util.BudgetContex
         // Player physics keep ticking with overlays open (matching
         // Classic); the masked ActionSet zeroes input.
         self.player.update(&engine.input, dt);
+        if (Session.mode == .singleplayer) Server.drain_local_packets();
         if (self.player.selected) |hit| {
             const block_id = World.provider.get_block(hit.x, hit.y, hit.z);
             if (!block_id.is_air()) try self.selection.update(block_id.bounds());

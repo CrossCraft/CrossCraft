@@ -61,6 +61,7 @@ const ResolveState = struct {
     hit_y_above: bool,
     hit_x: bool,
     hit_z: bool,
+    ignored_block: ?[3]u16,
 };
 
 /// `pos` is feet-centred; `vel` is displacement in blocks per tick.
@@ -73,6 +74,7 @@ pub fn move_and_wall_slide(
     height: f32,
     step_size: f32,
     was_on_ground: bool,
+    ignored_block: ?[3]u16,
 ) MoveResult {
     assert(std.math.isFinite(vel[0]) and std.math.isFinite(vel[1]) and std.math.isFinite(vel[2]));
     assert(std.math.isFinite(step_size) and step_size >= 0.0);
@@ -108,11 +110,12 @@ pub fn move_and_wall_slide(
         .hit_y_above = false,
         .hit_x = false,
         .hit_z = false,
+        .ignored_block = ignored_block,
     };
 
     var buf: [MaxCandidates]Candidate = undefined;
     var count: usize = 0;
-    broadphase(data, state.entity, state.vel, buf[0..], &count);
+    broadphase(data, state.entity, state.vel, ignored_block, buf[0..], &count);
     insertion_sort(buf[0..count]);
 
     for (buf[0..count]) |candidate| resolve_candidate(data, &state, candidate);
@@ -151,9 +154,9 @@ pub fn try_step_up(
     const raised_y = pos[1] + step_size;
 
     const raised = entity_aabb(pos[0], raised_y, pos[2], half_w, height);
-    if (overlaps_any_solid(data, raised)) return null;
+    if (overlaps_any_solid(data, raised, null)) return null;
 
-    const moved = move_and_wall_slide(data, .{ pos[0], raised_y, pos[2] }, .{ dx, 0.0, dz }, half_w, height, 0.0, false);
+    const moved = move_and_wall_slide(data, .{ pos[0], raised_y, pos[2] }, .{ dx, 0.0, dz }, half_w, height, 0.0, false, null);
     if (moved.x == pos[0] and moved.z == pos[2]) return null;
 
     const landed_y = find_landing_y(data, moved.x, raised_y, moved.z, half_w, height, step_size) orelse return null;
@@ -173,7 +176,7 @@ pub fn is_on_ground(
     var box = entity_aabb(pos[0], pos[1], pos[2], half_w, height);
     box.min_y -= Epsilon;
     box.max_y -= Epsilon;
-    return overlaps_any_solid(data, box);
+    return overlaps_any_solid(data, box, null);
 }
 
 fn entity_aabb(px: f32, py: f32, pz: f32, half_w: f32, height: f32) Aabb {
@@ -205,6 +208,7 @@ fn broadphase(
     data: *WorldProvider,
     entity: Aabb,
     vel: [3]f32,
+    ignored_block: ?[3]u16,
     out: []Candidate,
     count: *usize,
 ) void {
@@ -224,7 +228,7 @@ fn broadphase(
         while (bz <= bz_max) : (bz += 1) {
             var bx: i32 = bx_min;
             while (bx <= bx_max) : (bx += 1) {
-                const bb = solid_block_aabb(data, bx, by, bz) orelse continue;
+                const bb = solid_block_aabb(data, bx, by, bz, ignored_block) orelse continue;
                 if (!intersects(extent, bb)) continue;
 
                 const t = calc_time(entity, bb, vel);
@@ -243,12 +247,15 @@ fn broadphase(
 }
 
 /// World edges have solid floors and walls, but no ceiling.
-fn solid_block_aabb(data: *WorldProvider, bx: i32, by: i32, bz: i32) ?Aabb {
+fn solid_block_aabb(data: *WorldProvider, bx: i32, by: i32, bz: i32, ignored_block: ?[3]u16) ?Aabb {
     const dims = data.dims();
     if (by < 0) return full_cube(bx, by, bz);
     if (by >= dims.height) return null;
     if (bx < 0 or bx >= dims.length) return full_cube(bx, by, bz);
     if (bz < 0 or bz >= dims.depth) return full_cube(bx, by, bz);
+    if (ignored_block) |ib| {
+        if (bx == @as(i32, ib[0]) and by == @as(i32, ib[1]) and bz == @as(i32, ib[2])) return null;
+    }
 
     const block = data.get_block(bx, by, bz);
     if (!block.is_solid()) return null;
@@ -418,7 +425,7 @@ fn try_step(
         .max_y = new_y + height,
         .max_z = Math.max(final.max_z, block.max_z - Epsilon),
     };
-    if (overlaps_any_solid(data, adj)) return false;
+    if (overlaps_any_solid(data, adj, state.ignored_block)) return false;
 
     state.entity.min_y = new_y;
     state.entity.max_y = new_y + height;
@@ -427,7 +434,7 @@ fn try_step(
     return true;
 }
 
-fn overlaps_any_solid(data: *WorldProvider, box: Aabb) bool {
+fn overlaps_any_solid(data: *WorldProvider, box: Aabb, ignored_block: ?[3]u16) bool {
     const bx_min: i32 = floor_i32(box.min_x);
     const by_min: i32 = floor_i32(box.min_y);
     const bz_min: i32 = floor_i32(box.min_z);
@@ -441,7 +448,7 @@ fn overlaps_any_solid(data: *WorldProvider, box: Aabb) bool {
         while (bz <= bz_max) : (bz += 1) {
             var bx: i32 = bx_min;
             while (bx <= bx_max) : (bx += 1) {
-                const bb = solid_block_aabb(data, bx, by, bz) orelse continue;
+                const bb = solid_block_aabb(data, bx, by, bz, ignored_block) orelse continue;
                 if (intersects(box, bb)) return true;
             }
         }
@@ -476,7 +483,7 @@ fn find_landing_y(
         while (bz <= bz_max) : (bz += 1) {
             var bx: i32 = bx_min;
             while (bx <= bx_max) : (bx += 1) {
-                const bb = solid_block_aabb(data, bx, by, bz) orelse continue;
+                const bb = solid_block_aabb(data, bx, by, bz, null) orelse continue;
                 if (!overlaps_xz(box, bb)) continue;
                 if (bb.max_y < target_y or bb.max_y > start_y) continue;
                 if (landed == null or bb.max_y > landed.?) landed = bb.max_y;

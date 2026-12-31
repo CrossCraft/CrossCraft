@@ -515,6 +515,96 @@ pub fn apply_damage(
     self.send_player_damage(-1, amount, survival.data.health, cause, kb_x, kb_y, kb_z) catch {};
 }
 
+/// Caller must hold `world.lock_world()`.
+pub fn update_fall_state(self: *Client, pose: PlayerPose) void {
+    if (self.game_mode != .survival_test) return;
+    const survival = &(self.survival orelse return);
+    if (survival.data.health == 0) return;
+
+    const tp_serial = self.teleport_serial.load(.acquire);
+    if (tp_serial != self.last_teleport_serial) {
+        self.last_teleport_serial = tp_serial;
+        self.falling = false;
+        self.fall_peak_y = pose.y;
+        self.last_pose_y = pose.y;
+    }
+
+    const dims = world.provider.dims();
+    const bx: u16 = pose.x >> 5;
+    const eye_by: u16 = pose.y >> 5;
+    const bz: u16 = pose.z >> 5;
+    const feet_fp: u16 = pose.y -| 51;
+    const feet_by: u16 = feet_fp >> 5;
+    const body_by: u16 = (pose.y -| 25) >> 5;
+
+    const in_xz = bx < dims.length and bz < dims.depth;
+    const eye_block = if (in_xz and eye_by < dims.height) world.provider.get_block(bx, eye_by, bz) else blocks.Block.air;
+    const feet_block = if (in_xz and feet_by < dims.height) world.provider.get_block(bx, feet_by, bz) else blocks.Block.air;
+    const body_block = if (in_xz and body_by < dims.height) world.provider.get_block(bx, body_by, bz) else blocks.Block.air;
+
+    const in_water = eye_block.is_water() or feet_block.is_water() or body_block.is_water();
+    const in_lava = eye_block.is_lava() or feet_block.is_lava() or body_block.is_lava();
+
+    // Ground check across the player's +/-0.3 block horizontal footprint.
+    const x_min: u16 = (pose.x -| 10) >> 5;
+    const x_max: u16 = (pose.x +| 10) >> 5;
+    const z_min: u16 = (pose.z -| 10) >> 5;
+    const z_max: u16 = (pose.z +| 10) >> 5;
+    const frac_y: u16 = feet_fp & 31;
+    var on_ground = feet_by == 0 and frac_y <= 1;
+    if (!on_ground) {
+        const corners = [4][2]u16{
+            .{ x_min, z_min },
+            .{ x_max, z_min },
+            .{ x_min, z_max },
+            .{ x_max, z_max },
+        };
+        for (corners) |c| {
+            if (c[0] >= dims.length or c[1] >= dims.depth) continue;
+            if (feet_by > 0 and frac_y <= 1 and feet_by - 1 < dims.height) {
+                const below = world.provider.get_block(c[0], feet_by - 1, c[1]);
+                if (below.is_solid() and below.bounds().max_y == 16) {
+                    on_ground = true;
+                    break;
+                }
+            }
+            if (feet_by < dims.height) {
+                const b = world.provider.get_block(c[0], feet_by, c[1]);
+                if (b == .slab and frac_y >= 15 and frac_y <= 17) {
+                    on_ground = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (in_water or in_lava) {
+        self.falling = false;
+        self.fall_peak_y = pose.y;
+    } else if (on_ground) {
+        if (self.falling and self.fall_peak_y > pose.y) {
+            const drop_fp = self.fall_peak_y - pose.y;
+            if (drop_fp >= 128 and survival.data.health > 0) {
+                const raw_dmg = (drop_fp - 96) >> 5;
+                const dmg: u8 = @intCast(Math.min(raw_dmg, @as(u16, SurvivalState.max_health)));
+                self.apply_damage(dmg, .fall, 0, 0, 0);
+            }
+        }
+        self.falling = false;
+        self.fall_peak_y = pose.y;
+    } else {
+        if (!self.falling) {
+            if (pose.y < self.last_pose_y) {
+                self.falling = true;
+                self.fall_peak_y = self.last_pose_y;
+            }
+        } else if (pose.y > self.fall_peak_y) {
+            self.fall_peak_y = pose.y;
+        }
+    }
+    self.last_pose_y = pose.y;
+}
+
 fn send_world(self: *Client) !void {
     assert(self.id >= 0);
     assert(self.local or self.out != null);
@@ -807,7 +897,17 @@ fn handle_position(ctx: *anyopaque, e: zb.PositionAndOrientationToServer) !void 
         } });
         return;
     }
-    self.pose.store(.{ .x = e.x, .y = e.y, .z = e.z, .yaw = e.yaw, .pitch = e.pitch });
+    const next_pose: PlayerPose = .{ .x = e.x, .y = e.y, .z = e.z, .yaw = e.yaw, .pitch = e.pitch };
+    if (self.game_mode == .survival_test) {
+        world.lock_world();
+        defer world.unlock_world();
+
+        if (self.is_dead()) return;
+        self.pose.store(next_pose);
+        self.update_fall_state(next_pose);
+        return;
+    }
+    self.pose.store(next_pose);
 }
 
 /// Unauthenticated clients keep their authoritative pose and only get
@@ -827,7 +927,17 @@ pub fn apply_position(self: *Client, e: zb.PositionAndOrientationToServer) void 
         self.apply_position_unauthenticated(e);
         return;
     }
-    self.pose.store(.{ .x = e.x, .y = e.y, .z = e.z, .yaw = e.yaw, .pitch = e.pitch });
+    const next_pose: PlayerPose = .{ .x = e.x, .y = e.y, .z = e.z, .yaw = e.yaw, .pitch = e.pitch };
+    if (self.game_mode == .survival_test) {
+        world.lock_world();
+        defer world.unlock_world();
+
+        if (self.is_dead()) return;
+        self.pose.store(next_pose);
+        self.update_fall_state(next_pose);
+        return;
+    }
+    self.pose.store(next_pose);
 }
 
 fn handle_message(ctx: *anyopaque, event: zb.Message) !void {

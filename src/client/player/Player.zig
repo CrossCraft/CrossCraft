@@ -182,6 +182,20 @@ const PendingBlock = struct {
     block: Block,
 };
 
+// Client-side pass-through prediction while an airborne break round-trips.
+const PendingBreak = struct {
+    x: u16,
+    y: u16,
+    z: u16,
+    timer: f32,
+};
+
+const ActionEdges = struct {
+    break_pressed: bool = false,
+    place_pressed: bool = false,
+    pick_pressed: bool = false,
+};
+
 const Tick: f32 = 0.05;
 const MaxFrameDt: f32 = 0.25;
 const NoclipSpeed: f32 = 20.0;
@@ -307,6 +321,7 @@ prev_inputs: PrevInputs,
 gameplay_was_active: bool,
 
 pending_block: ?PendingBlock,
+pending_break: ?PendingBreak,
 
 writer: *std.Io.Writer,
 
@@ -401,6 +416,7 @@ pub fn init(
         .prev_inputs = .{},
         .gameplay_was_active = false,
         .pending_block = null,
+        .pending_break = null,
         .writer = writer,
         .particle_sink = null,
         .held_renderer = null,
@@ -436,6 +452,7 @@ pub fn hurt_flash_alpha(self: *const Player) u8 {
 
 pub fn apply_damage(self: *Player, event: core.zb_st.PlayerDamage) void {
     const survival = &(self.survival orelse return);
+    if (survival.data.health == 0) return;
     const prev_hp = survival.data.health;
     const new_hp = Math.min(event.health, World.SurvivalState.max_health);
     survival.data.health = new_hp;
@@ -480,6 +497,8 @@ pub fn apply_survival_data(self: *Player, stats: core.zb_st.PlayerStats) void {
         self.invuln_ticks = 0;
         self.last_health = survival.data.health;
         self.bubble_pop_ticks = 0;
+        self.selected_slot = 0;
+        self.sent_selected_slot = 0;
     } else {
         if (survival.data.health > self.last_health or self.invuln_ticks == 0) {
             self.last_health = survival.data.health;
@@ -527,7 +546,44 @@ pub fn apply_server_position(self: *Player, pose: core.Server.Client.PlayerPose)
     self.camera.pitch = @as(f32, @floatFromInt(@as(i8, @bitCast(pose.pitch)))) * turn;
     self.hit_horizontal = false;
     self.can_liquid_jump = false;
+    self.pending_break = null;
     self.on_ground = collision.on_ground(self.pos_x, self.pos_y, self.pos_z);
+}
+
+pub fn send_position(self: *Player, skip_if_buffered: bool) void {
+    if (skip_if_buffered and self.writer.end > 0) {
+        self.writer.flush() catch {};
+        return;
+    }
+    const eye_y = self.pos_y + collision.EyeHeight;
+    const x_fp: u16 = fp_coord(self.pos_x);
+    const y_fp: u16 = fp_coord(eye_y);
+    const z_fp: u16 = fp_coord(self.pos_z);
+
+    // Camera yaw is CCW; Classic yaw is CW with the same zero point.
+    const yaw_u8 = angle_to_classic_u8(-self.camera.yaw);
+    const pitch_u8 = angle_to_classic_u8(self.camera.pitch);
+
+    proto.send_position_to_server(self.writer, -1, x_fp, y_fp, z_fp, yaw_u8, pitch_u8) catch return;
+    self.writer.flush() catch {};
+}
+
+fn fp_coord(v: f32) u16 {
+    const scaled = v * 32.0;
+    if (scaled < 0.0) return 0;
+    if (scaled > 65535.0) return 65535;
+    return @intFromFloat(scaled);
+}
+
+fn angle_to_classic_u8(angle: f32) u8 {
+    const tau: f32 = std.math.tau;
+    var normalized = angle;
+    while (normalized < 0.0) normalized += tau;
+    while (normalized >= tau) normalized -= tau;
+    const scaled = normalized * (256.0 / tau);
+    if (scaled <= 0.0) return 0;
+    if (scaled >= 255.0) return 255;
+    return @intFromFloat(scaled);
 }
 
 pub fn consume_fly_tap_event(self: *Player) ?FlyTapEvent {
@@ -576,6 +632,38 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
         if (self.bubble_pop_ticks > 0) self.bubble_pop_ticks -= 1;
     }
 
+    if (self.pending_break) |*pb| {
+        const block = World.provider.get_block(pb.x, pb.y, pb.z);
+        if (block.is_air()) {
+            self.pending_break = null;
+        } else {
+            pb.timer -= dt;
+            if (pb.timer <= 0.0) {
+                const bh = block.collision_height();
+                if (bh > 0.0) {
+                    const bx0: f32 = @floatFromInt(pb.x);
+                    const by0: f32 = @floatFromInt(pb.y);
+                    const bz0: f32 = @floatFromInt(pb.z);
+                    const block_top = by0 + bh;
+                    const overlaps =
+                        self.pos_x + collision.HalfW > bx0 and
+                        self.pos_x - collision.HalfW < bx0 + 1.0 and
+                        self.pos_y + collision.Height > by0 and
+                        self.pos_y < block_top and
+                        self.pos_z + collision.HalfW > bz0 and
+                        self.pos_z - collision.HalfW < bz0 + 1.0;
+                    if (overlaps) {
+                        self.pos_y = block_top + core.physics.Epsilon;
+                        self.prev_y = self.pos_y;
+                        if (self.vel_y < 0.0) self.vel_y = 0.0;
+                        self.on_ground = true;
+                    }
+                }
+                self.pending_break = null;
+            }
+        }
+    }
+
     if (self.is_dead()) {
         self.death_time += dt;
         self.mouse_captured = false;
@@ -586,6 +674,7 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
         self.break_held = false;
         self.place_held = false;
         self.selected = null;
+        self.pending_break = null;
         // Let gravity and residual knockback settle instead of freezing mid-air.
         self.run_ticks(dt);
         self.sync_camera();
@@ -594,12 +683,38 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
 
     self.mouse_captured = sys.effective_cursor_mode() == .captured;
 
-    self.poll_inputs(sys, dt);
+    const actions = self.poll_inputs(sys, dt);
+
+    self.apply_look(dt);
+
+    if (self.noclip) {
+        self.update_noclip(dt);
+    } else if (self.fly) {
+        self.update_fly(dt);
+    } else {
+        self.run_ticks(dt);
+    }
+
+    self.sync_camera();
+
+    self.selected = self.raycast_block(Reach);
 
     if (self.survival != null and self.selected_slot != self.sent_selected_slot) {
         self.sent_selected_slot = self.selected_slot;
         proto.send_select_slot_to_server(self.writer, self.selected_slot) catch {};
         self.writer.flush() catch {};
+    }
+
+    if (actions.break_pressed) {
+        self.break_repeat_timer = 0;
+        self.do_break();
+    }
+    if (actions.place_pressed) {
+        self.place_repeat_timer = 0;
+        self.do_place();
+    }
+    if (actions.pick_pressed) {
+        self.do_pick_block();
     }
 
     // Delay shoulder actions one frame so an L+R chord can cancel them.
@@ -641,20 +756,6 @@ pub fn update(self: *Player, sys: *input.InputSystem, dt: f32) void {
     } else {
         self.place_repeat_timer = 0;
     }
-
-    self.apply_look(dt);
-
-    if (self.noclip) {
-        self.update_noclip(dt);
-    } else if (self.fly) {
-        self.update_fly(dt);
-    } else {
-        self.run_ticks(dt);
-    }
-
-    self.sync_camera();
-
-    self.selected = self.raycast_block(Reach);
 }
 
 fn apply_look(self: *Player, dt: f32) void {
@@ -727,6 +828,7 @@ fn update_fly(self: *Player, dt: f32) void {
         dy,
         dz,
         false,
+        null,
     );
 
     self.pos_x = result.x;
@@ -935,6 +1037,10 @@ fn block_under_feet(self: *const Player) Block {
 
 fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
     const was_on_ground = self.on_ground;
+    const ignored: ?[3]u16 = if (self.pending_break) |pb|
+        if (!World.provider.get_block(pb.x, pb.y, pb.z).is_air()) .{ pb.x, pb.y, pb.z } else null
+    else
+        null;
 
     var result = collision.move_and_collide(
         self.pos_x,
@@ -944,6 +1050,7 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
         self.vel_y,
         self.vel_z,
         was_on_ground,
+        ignored,
     );
 
     self.hit_horizontal = result.hit_x or result.hit_z;
@@ -956,6 +1063,7 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
                 self.pos_z = stepped.z;
                 self.on_ground = true;
                 self.vel_y = 0;
+                if (!was_on_ground and !self.is_dead()) self.send_position(false);
                 return;
             }
         }
@@ -990,6 +1098,8 @@ fn collide_and_move(self: *Player, liquid: ?collision.Liquid) void {
     if (result.hit_y_above and self.vel_y > 0) self.vel_y = 0;
 
     self.on_ground = result.on_ground;
+    // Report landings immediately so a subsequent break cannot delete the block first.
+    if (!was_on_ground and self.on_ground and !self.is_dead()) self.send_position(false);
 }
 
 fn sync_camera(self: *Player) void {
@@ -1499,7 +1609,8 @@ fn draw_hotbar_blocks(self: *const Player, list: *UiDrawList, hud_y_shift: i16) 
     }
 }
 
-fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
+fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) ActionEdges {
+    var edges: ActionEdges = .{};
     const actions = bindings.actions();
     const active_now = is_gameplay_active(sys);
     const fresh_activation = active_now and !self.gameplay_was_active;
@@ -1555,7 +1666,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
         self.reset_jump_taps();
         self.break_suppressed = true;
         self.place_suppressed = true;
-        return;
+        return edges;
     }
 
     if (rising_edge(self.prev_inputs.jump, jump)) self.record_jump_tap();
@@ -1594,26 +1705,18 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
             self.break_repeat_timer = 0;
             self.place_repeat_timer = 0;
         } else {
-            if (break_pressed) {
-                self.break_repeat_timer = 0;
-                self.do_break();
-            }
-            if (place_pressed) {
-                self.place_repeat_timer = 0;
-                self.do_place();
-            }
+            if (break_pressed) edges.break_pressed = true;
+            if (place_pressed) edges.place_pressed = true;
         }
     } else {
         self.break_held = br == .pressed;
         if (rising_edge(self.prev_inputs.break_, br)) {
-            self.break_repeat_timer = 0;
-            self.do_break();
+            edges.break_pressed = true;
         }
 
         self.place_held = pl == .pressed;
         if (rising_edge(self.prev_inputs.place, pl)) {
-            self.place_repeat_timer = 0;
-            self.do_place();
+            edges.place_pressed = true;
         }
     }
     self.prev_inputs.break_ = br;
@@ -1621,7 +1724,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
 
     const pb = sys.button(actions.pick_block).current;
     if (rising_edge(self.prev_inputs.pick_block, pb)) {
-        self.do_pick_block();
+        edges.pick_pressed = true;
     }
     self.prev_inputs.pick_block = pb;
 
@@ -1703,6 +1806,7 @@ fn poll_inputs(self: *Player, sys: *input.InputSystem, dt: f32) void {
     } else if (scroll < -HotbarScrollDeadband) {
         self.selected_slot = if (self.selected_slot + 1 >= HotbarSlots) 0 else self.selected_slot + 1;
     }
+    return edges;
 }
 
 fn age_jump_taps(self: *Player, dt: f32) void {
@@ -1771,6 +1875,14 @@ fn do_break(self: *Player) void {
             ps.spawn_break(block_id, hit.x, hit.y, hit.z);
         }
         SoundManager.play_dig(block_id, hit.x, hit.y, hit.z);
+        if (!self.on_ground) {
+            self.pending_break = .{
+                .x = hit.x,
+                .y = hit.y,
+                .z = hit.z,
+                .timer = 0.25,
+            };
+        }
     }
     send_block_change(self.writer, hit.x, hit.y, hit.z, 0, .air);
 }

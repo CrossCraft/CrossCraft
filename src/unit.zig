@@ -6,6 +6,7 @@ const LoadState = @import("client/state/LoadState.zig");
 const HttpClient = @import("client/auth/HttpClient.zig");
 const BundledSave = @import("client/state/BundledSave.zig");
 const bindings = @import("client/player/bindings.zig");
+const ClientConn = @import("client/connection/ClientConn.zig");
 const ServerState = @import("server/ServerState.zig");
 
 comptime {
@@ -17,5 +18,6 @@ comptime {
     _ = HttpClient;
     _ = BundledSave;
     _ = bindings;
+    _ = ClientConn;
     _ = ServerState;
 }

@@ -29,16 +29,20 @@ const ProtocolDispatcher = union(GameMode) {
     }
 };
 
+pub const PlayerEvent = union(enum) {
+    position: Pose,
+    survival_data: zb_st.PlayerStats,
+    survival_inventory: zb_st.Inventory,
+    damage: zb_st.PlayerDamage,
+};
+
 reader: *std.Io.Reader,
 writer: *std.Io.Writer,
 game_mode: GameMode,
 protocol: ProtocolDispatcher,
 
-// Network thread publishes snapshots; only the game thread consumes them.
-correction: core.AtomicSnapshotType(Pose),
-survival_data: core.AtomicSnapshotType(zb_st.PlayerStats),
-survival_inventory: core.AtomicSnapshotType(zb_st.Inventory),
-damage_events: core.EventRingType(zb_st.PlayerDamage, 16),
+// Single FIFO preserves server wire order across teleports, stats, and damage.
+player_events: core.EventRingType(PlayerEvent, 64),
 quit_requested: bool,
 /// False when sharing World.provider with an embedded local server so edits already applied authoritatively are not re-applied out of order.
 apply_block_changes: bool,
@@ -53,10 +57,7 @@ pub fn init(self: *ClientConn, reader: *std.Io.Reader, writer: *std.Io.Writer, g
     self.reader = reader;
     self.writer = writer;
     self.game_mode = game_mode;
-    self.correction = .{};
-    self.survival_data = .{};
-    self.survival_inventory = .{};
-    self.damage_events = .{};
+    self.player_events = .{};
     self.quit_requested = false;
     self.apply_block_changes = true;
     self.world_renderer = null;
@@ -175,7 +176,7 @@ fn on_spawn(ctx: *anyopaque, pid: i8, name: *const [64]u8, x: u16, y: u16, z: u1
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     log.info("SpawnPlayer: pid={d} pos=({d},{d},{d})", .{ pid, x, y, z });
     if (pid == -1) {
-        self.correction.store(.{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch });
+        _ = self.player_events.push(.{ .position = .{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch } });
         return;
     }
     if (self.player_list) |pl| pl.spawn(pid, name, x, y, z, yaw, pitch);
@@ -184,41 +185,29 @@ fn on_spawn(ctx: *anyopaque, pid: i8, name: *const [64]u8, x: u16, y: u16, z: u1
 fn on_position(ctx: *anyopaque, pid: i8, x: u16, y: u16, z: u16, yaw: u8, pitch: u8) void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
     if (pid == -1) {
-        self.correction.store(.{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch });
+        _ = self.player_events.push(.{ .position = .{ .x = x, .y = y, .z = z, .yaw = yaw, .pitch = pitch } });
         return;
     }
     if (self.player_list) |pl| pl.update_position(pid, x, y, z, yaw, pitch);
 }
 
-pub fn take_position(self: *ClientConn) ?Pose {
-    return self.correction.take();
-}
-
-pub fn take_survival_data(self: *ClientConn) ?zb_st.PlayerStats {
-    return self.survival_data.take();
-}
-
-pub fn take_survival_inventory(self: *ClientConn) ?zb_st.Inventory {
-    return self.survival_inventory.take();
-}
-
-pub fn pop_damage_event(self: *ClientConn) ?zb_st.PlayerDamage {
-    return self.damage_events.pop();
+pub fn pop_player_event(self: *ClientConn) ?PlayerEvent {
+    return self.player_events.pop();
 }
 
 fn on_player_data(ctx: *anyopaque, event: zb_st.PlayerData) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    self.survival_data.store(event.stats);
+    _ = self.player_events.push(.{ .survival_data = event.stats });
 }
 
 fn on_player_inventory(ctx: *anyopaque, event: zb_st.PlayerInventory) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    self.survival_inventory.store(event.inventory);
+    _ = self.player_events.push(.{ .survival_inventory = event.inventory });
 }
 
 fn on_player_damage(ctx: *anyopaque, event: zb_st.PlayerDamage) !void {
     const self: *ClientConn = @ptrCast(@alignCast(ctx));
-    _ = self.damage_events.push(event);
+    _ = self.player_events.push(.{ .damage = event });
 }
 
 fn on_message(ctx: *anyopaque, pid: i8, message: *const [64]u8) void {
