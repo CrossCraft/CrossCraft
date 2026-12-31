@@ -40,12 +40,12 @@ const ArmHalfW: i16 = 256;
 const ArmHalfH: i16 = 768;
 
 // Empty-hand YZX rotation and view-space position fitted to reference screenshot.
-const ArmRotX: f32 = -35.6 * std.math.pi / 180.0;
-const ArmRotY: f32 = -75.6 * std.math.pi / 180.0;
-const ArmRotZ: f32 = 126.3 * std.math.pi / 180.0;
-const ArmBaseX: f32 = 0.627;
-const ArmBaseY: f32 = -0.664;
-const ArmBaseZ: f32 = -0.849;
+const ArmRotX: f32 = -26.87 * std.math.pi / 180.0;
+const ArmRotY: f32 = -68.25 * std.math.pi / 180.0;
+const ArmRotZ: f32 = 127.31 * std.math.pi / 180.0;
+const ArmBaseX: f32 = 0.6170;
+const ArmBaseY: f32 = -0.6408;
+const ArmBaseZ: f32 = -0.8117;
 
 const PlacePeriod: f32 = 0.25;
 const DigPeriod: f32 = 0.35;
